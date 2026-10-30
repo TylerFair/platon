@@ -458,6 +458,7 @@ class BatchedLikelihood:
         """
         size, _, nbin = limbs.shape
         marginal = getattr(self.fit, "marginal_params", ())
+        leading_fraction = fraction   # sector1 (limbs[:, 0]) leads
 
         def column(name, default=0):
             value = np.asarray(values.get(name, default))
@@ -481,6 +482,8 @@ class BatchedLikelihood:
         blocks = {"transit": (calculated - self.depths, errors)}
         if values.get("time_shifts") is not None:
             shifts = values["time_shift_coefficients"] * (np.sqrt(limbs[:, 1]) - np.sqrt(limbs[:, 0]))
+            if values.get("time_shift_fraction_response") is not None:
+                shifts = shifts * np.interp(leading_fraction, *values["time_shift_fraction_response"])[:, None]
             apply_offsets(shifts, "time_shift")
             errors = np.broadcast_to(values["time_shift_errors"], shifts.shape)
             blocks["time_shift"] = shifts - values["time_shifts"], errors
@@ -540,6 +543,8 @@ class BatchedLikelihood:
             blocks = {"transit": (calculated - self.depths, errors)}
             if p.get("time_shifts") is not None:
                 shifts = p["time_shift_coefficients"] * (np.sqrt(limbs[1]) - np.sqrt(limbs[0]))
+                if p.get("time_shift_fraction_response") is not None:
+                    shifts = shifts * np.interp(p["sector1.fraction"], *p["time_shift_fraction_response"])
                 self.retriever._apply_offsets(shifts, p, "time_shift")
                 errors = p["time_shift_errors"]
                 blocks["time_shift"] = shifts - p["time_shifts"], errors

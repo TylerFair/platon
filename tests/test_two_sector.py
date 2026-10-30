@@ -532,6 +532,49 @@ class TestTwoSectorForwardModel(unittest.TestCase):
             with self.assertRaises(ValueError):
                 retriever._validate_params(fit_info, self.calculator)
 
+    def test_time_shift_fraction_response(self):
+        from platon.combined_retriever import CombinedRetriever
+        retriever = CombinedRetriever()
+        model = TwoSectorTerminator(
+            TerminatorSector(isothermal(900), 1e3), TerminatorSector(isothermal(1400), 1e6))
+        _, depths, info = self.calculator.compute_depths(model, self.Rs, self.Mp, self.Rp)
+        coefficients = np.full(len(depths), 3e3)
+        grid = np.array([0.1, 0.3, 0.5, 0.7, 0.9])
+        g = np.array([0.29, 0.79, 1.0, 0.79, 0.29])
+        common = dict(transit_terminator=model, time_shifts=np.zeros(len(depths)),
+                      time_shift_errors=np.ones(len(depths)), a=A_ORBIT,
+                      time_shift_coefficients=coefficients)
+        plain = retriever.get_default_fit_info(self.Rs, self.Mp, self.Rp, **common)
+        scaled = retriever.get_default_fit_info(self.Rs, self.Mp, self.Rp,
+                                                time_shift_fraction_response=(grid, g), **common)
+        for fit_info in (plain, scaled):
+            for name in ("sector1.T", "sector2.T"):
+                fit_info.add_uniform_fit_param(name, 500, 2000)
+        args = (self.calculator, None)
+        rest = (depths, np.full_like(depths, 1e-5), None, None)
+        params = [plain._get(n) for n in plain.fit_param_names]
+        # At f = 1/2 (g = 1) the response leaves the model exactly unchanged
+        a = retriever._ln_like(params, *args, plain, *rest, ret_best_fit=True)[1]
+        b = retriever._ln_like(params, *args, scaled, *rest, ret_best_fit=True)[1]
+        np.testing.assert_array_equal(a["time_shifts"], b["time_shifts"])
+        # A free fraction: shifts scale by g(f), depths are combined by fraction
+        scaled.add_uniform_fit_param("sector1.fraction", 0.1, 0.9)
+        retriever._validate_params(scaled, self.calculator)
+        params = [scaled._get(n) for n in scaled.fit_param_names]
+        params[scaled.fit_param_names.index("sector1.fraction")] = 0.3
+        best = retriever._ln_like(params, *args, scaled, *rest, ret_best_fit=True)
+        leading, trailing = best[1]["cold_depths"], best[1]["hot_depths"]
+        np.testing.assert_allclose(best[1]["time_shifts"],
+                                   0.79 * coefficients * (np.sqrt(trailing) - np.sqrt(leading)))
+        np.testing.assert_allclose(best[0], 0.3 * leading + 0.7 * trailing)
+        # Without the response, or with a prior beyond its grid, a free fraction is refused
+        plain.add_uniform_fit_param("sector1.fraction", 0.1, 0.9)
+        with self.assertRaises(ValueError):
+            retriever._validate_params(plain, self.calculator)
+        scaled.all_params["sector1.fraction"].low_lim = 0.05
+        with self.assertRaises(ValueError):
+            retriever._validate_params(scaled, self.calculator)
+
     def test_time_shift_depths_per_visit(self):
         model = TwoSectorTerminator(TerminatorSector(isothermal(900)),
                                     TerminatorSector(isothermal(1400)))

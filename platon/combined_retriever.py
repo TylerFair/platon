@@ -95,9 +95,22 @@ class CombinedRetriever:
         terminator = None if terminator_param is None else \
             terminator_param.best_guess
 
-        if fit_info._get("time_shifts") is not None and (terminator is None or
+        response = fit_info._get("time_shift_fraction_response") \
+            if "time_shift_fraction_response" in fit_info.all_params else None
+        if fit_info._get("time_shifts") is not None and response is None and (terminator is None or
                 "sector1.fraction" in fit_info.fit_param_names or fit_info._get("sector1.fraction") != 0.5):
-            raise ValueError("time_shifts require a transit_terminator with sector1.fraction fixed at 0.5")
+            raise ValueError("time_shifts require a transit_terminator with sector1.fraction fixed at 0.5, "
+                             "or a time_shift_fraction_response")
+        if response is not None:
+            grid = np.asarray(response[0], float)
+            if terminator is None or fit_info._get("time_shifts") is None or np.any(np.diff(grid) <= 0):
+                raise ValueError("time_shift_fraction_response needs time_shifts, a transit_terminator "
+                                 "and an increasing grid of fractions")
+            param = fit_info.all_params["sector1.fraction"]
+            low, high = (param.low_lim, param.high_lim) if "sector1.fraction" in fit_info.fit_param_names \
+                else (param.best_guess, param.best_guess)
+            if not grid[0] <= low <= high <= grid[-1]:
+                raise ValueError("sector1.fraction must stay within the time_shift_fraction_response grid")
 
         if terminator is not None:
             cloud_fraction = fit_info.all_params["cloud_fraction"].best_guess
@@ -771,6 +784,9 @@ class CombinedRetriever:
                     if not transit_profile.cold_leads:
                         leading, trailing = trailing, leading
                     shifts = params_dict["time_shift_coefficients"] * (np.sqrt(trailing) - np.sqrt(leading))
+                    response = params_dict.get("time_shift_fraction_response")
+                    if response is not None:   # sector1, the leading limb, covers this fraction
+                        shifts = shifts * np.interp(params_dict["sector1.fraction"], *response)
                     self._apply_offsets(shifts, params_dict, "time_shift")
                     self._apply_slopes(shifts, params_dict)
                     residuals = shifts - params_dict["time_shifts"]
@@ -1359,6 +1375,7 @@ class CombinedRetriever:
                              transit_visits=None,
                              time_shifts=None, time_shift_errors=None,
                              time_shift_offsets=None, time_shift_coefficients=None,
+                             time_shift_fraction_response=None,
                              time_shift_slopes=None, time_shift_slope_basis=None,
                              time_shift_error_excesses=None,
                              **profile_kwargs):
@@ -1446,6 +1463,13 @@ class CombinedRetriever:
             light-curve fits that measured the shifts (e.g. their linear
             response to a small limb asymmetry).  The model shift is the
             coefficient times the trailing minus the leading limb radius.
+        time_shift_fraction_response : (array, array), optional
+            The time shifts' dependence on the leading limb's fraction of the
+            circumference: a grid of fractions and g = k(f) / k(1/2) on it
+            (e.g. from an analytic forward model of the light-curve fits).
+            With it, sector1.fraction may differ from 0.5 or be fitted, and the
+            model shifts are multiplied by g interpolated at sector1.fraction;
+            the depths are combined by fraction as always.
         profile_type : string
             "isothermal", "parametric" (Madhusudhan & Seager 2009),
             "radiative_solution" (Line et al 2013), or "guillot" (Guillot
