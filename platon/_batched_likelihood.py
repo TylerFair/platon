@@ -7,8 +7,8 @@ the scalar likelihood's values exactly.  It deliberately checks its
 supported model family:
 equilibrium abundances, free vertically constant VMRs with a filler gas, or
 free VMRs on top of equilibrium, shared or per sector; fitted (partial) or
-fixed full cloud cover per sector, or a 1-D patchy cloud_fraction; at most
-one unocculted stellar heterogeneity.  Unsupported physics/settings raise at
+fixed full cloud cover per sector, or a 1-D patchy cloud_fraction; and
+up to two unocculted stellar heterogeneities.  Unsupported physics/settings raise at
 construction, and rows the batch cannot reproduce exactly are evaluated by
 the scalar likelihood, instead of silently using an approximate forward or
 changing the scalar likelihood.
@@ -121,13 +121,12 @@ class BatchedLikelihood:
         else:
             self.dual = any(s + "cloud_fraction" in names or p[s + "cloud_fraction"] != 1
                             for s in SECTORS)
-        if p.get("transit_visits") or {"T_het2", "het2_cov_frac"} & names or \
-           np.ndim(p["T_het"]) or np.ndim(p["het_cov_frac"]) or \
-           (p.get("het2_cov_frac") is not None and np.any(np.asarray(p["het2_cov_frac"]) != 0)):
-            raise ValueError("Batched likelihood supports one heterogeneity without "
+        if p.get("transit_visits") or np.ndim(p["T_het"]) or np.ndim(p["het_cov_frac"]) or \
+           np.ndim(p.get("T_het2")) or np.ndim(p.get("het2_cov_frac")):
+            raise ValueError("Batched likelihood supports up to two heterogeneities without "
                              "per-visit values")
-        supported = {"Rp", "Mp", "T_star", "T_het", "het_cov_frac", "log_P_quench",
-                     "error_excess"}
+        supported = {"Rp", "Mp", "T_star", "T_het", "het_cov_frac", "T_het2", "het2_cov_frac",
+                     "log_P_quench", "error_excess"}
         if self.profile_type == "guillot":
             supported.update(("log_k_th", "T_int"))
         if not self.free_vmr:
@@ -172,6 +171,10 @@ class BatchedLikelihood:
             # the heterogeneity branch that sampled rows use
             prior = fit_info.all_params["het_cov_frac"]
             het_cov_frac = 0.5 * (prior.low_lim + prior.high_lim)
+        het2_cov_frac = p.get("het2_cov_frac")
+        if "het2_cov_frac" in names and not het2_cov_frac:
+            prior = fit_info.all_params["het2_cov_frac"]
+            het2_cov_frac = 0.5 * (prior.low_lim + prior.high_lim)
         vmrs = None
         if self.gases is not None:
             prefix = "sector1." if self.per_sector_gases else ""
@@ -189,7 +192,7 @@ class BatchedLikelihood:
             scattering_ref_wavelength=1e-6, add_collisional_absorption=True,
             cloudtop_pressure=first.cloudtop_pressure, custom_abundances=None,
             T_star=p["T_star"], T_het=p["T_het"], het_cov_frac=het_cov_frac,
-            T_het2=p.get("T_het2"), het2_cov_frac=p.get("het2_cov_frac"), ri=None,
+            T_het2=p.get("T_het2"), het2_cov_frac=het2_cov_frac, ri=None,
             frac_scale_height=p["frac_scale_height"], number_density=10.0**p["log_number_density"],
             part_size=10.0**p["log_part_size"], part_size_std=0.5,
             P_quench=10.0**p["log_P_quench"], zero_opacities=zero_opacities,
@@ -387,6 +390,9 @@ class BatchedLikelihood:
             fallback |= ((self.stellar_temps[0] <= star32) &
                          (star32 <= self.stellar_temps[-1])) != self.cfg.stellar_in_grid
         fallback |= (het_cov_frac != 0.0) != self.cfg.has_het
+        het2_cov_frac = column("het2_cov_frac") if values.get("het2_cov_frac") is not None \
+            else np.zeros(size)
+        fallback |= (het2_cov_frac != 0.0) != self.cfg.has_het2
         fallback |= np.any(sort_layers != self.cfg.sort_layers, axis=1)
         fallback &= np.all(np.isfinite(rows), axis=1) & within_limits
         reasons[fallback] = "scalar"
@@ -409,6 +415,9 @@ class BatchedLikelihood:
         if values["T_het"] is not None:
             packed[:, :, fm.SC_T_HET] = column("T_het")[:, None]
         packed[:, :, fm.SC_HET_FRAC] = het_cov_frac[:, None]
+        if values.get("T_het2") is not None:
+            packed[:, :, fm.SC_T_HET2] = column("T_het2")[:, None]
+        packed[:, :, fm.SC_HET2_FRAC] = het2_cov_frac[:, None]
         packed[:, :, fm.SC_P_QUENCH] = quench[:, None]
         packed[:, :, fm.SC_LOG10_P_QUENCH] = np.array(
             [math.log10(max(q, 1e-99)) for q in quench])[:, None]

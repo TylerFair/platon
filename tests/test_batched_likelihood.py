@@ -46,7 +46,8 @@ class TestBatchedLikelihood(unittest.TestCase):
                                       3 * len(evaluator.pressures) - 1 + 10, np.float32)
         evaluator.free_vmr, evaluator.gases, evaluator.dual = False, None, True
         evaluator.profile_type = "guillot"
-        evaluator.cfg = SimpleNamespace(stellar_in_grid=True, has_het=False, sort_layers=True)
+        evaluator.cfg = SimpleNamespace(stellar_in_grid=True, has_het=False, has_het2=False,
+                                        sort_layers=True)
         evaluator.stellar_temps = np.array([2300., 12000.])
         evaluator.cloudtop_range = (1e-4, 1e8)
         packed, _, valid, fallback, _, _, _, _ = evaluator.prepare(rows)
@@ -295,6 +296,46 @@ class TestBatchedLikelihood(unittest.TestCase):
                     np.testing.assert_array_equal(actual, expected, err_msg=label)
                     self.assertGreater(np.sum(batch.last_reasons == ""), 8, label)
                     self.assertEqual(batch.last_depths.shape, (24, 1, n), label)
+
+    def test_matches_scalar_heterogeneities(self):
+        """One or two unocculted heterogeneities (a spot and a facula), with
+        T_star fitted: batched rows equal _ln_like exactly, and the batch, not
+        its scalar fallback, evaluates them."""
+        low, high, depths, errors = np.loadtxt(
+            "tests/testing_data/hd209458b_transit_depths", unpack=True)
+        bins = np.array([low, high]).T
+        calc = TransitDepthCalculator()
+        calc.change_wavelength_bins(bins)
+        retriever = CombinedRetriever()
+        rng = np.random.default_rng(1971)
+        Rs = 1.19 * R_sun
+        for two in (False, True):
+            kwargs = dict(T_star=6000, T_het=5500, het_cov_frac=.05)
+            priors = dict(T=(800, 1800), Rp=(1.3 * R_jup, 1.5 * R_jup), log_cloudtop_P=(2, 6),
+                          log_scatt_factor=(0, 2), scatt_slope=(2, 6), logZ=(-1, 2),
+                          CO_ratio=(.2, 1), T_het=(4500, 6000), het_cov_frac=(0, .5))
+            if two:
+                kwargs.update(T_het2=6300, het2_cov_frac=.05)
+                priors.update(T_het2=(6000, 7000), het2_cov_frac=(0, .5))
+            full = CombinedRetriever.get_default_fit_info(
+                Rs=Rs, Mp=0.73 * M_jup, Rp=1.4 * R_jup, T=1200, logZ=1, CO_ratio=.5,
+                log_cloudtop_P=5, **kwargs)
+            for name, bounds in priors.items():
+                full.add_uniform_fit_param(name, *bounds)
+            full.add_gaussian_fit_param("T_star", 100)
+            label = "two heterogeneities" if two else "one heterogeneity"
+            batch = retriever._batched_ln_like(calc, None, full, depths, errors, None, None,
+                                               batch_size=16)
+            self.assertIsNotNone(batch, label)
+            self.assertEqual(batch.cfg.has_het2, two, label)
+            rows = np.array([full._from_unit_interval_array(u) for u in
+                             rng.uniform(.02, .98, (24, len(full.fit_param_names)))])
+            expected = np.array([retriever._ln_like(row, calc, None, full, depths, errors,
+                                                    None, None) for row in rows])
+            actual = batch(rows)
+            self.assertGreater(np.isfinite(expected).sum(), 8, label)
+            np.testing.assert_array_equal(actual, expected, err_msg=label)
+            self.assertGreater(np.sum(batch.last_reasons == ""), 8, label)
 
     def test_matches_scalar_vmrs_on_equilibrium(self):
         """Free constant VMRs on top of equilibrium chemistry (shared or per
