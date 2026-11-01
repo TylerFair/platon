@@ -121,12 +121,28 @@ class BatchedLikelihood:
         else:
             self.dual = any(s + "cloud_fraction" in names or p[s + "cloud_fraction"] != 1
                             for s in SECTORS)
-        if p.get("transit_visits") or np.ndim(p["T_het"]) or np.ndim(p["het_cov_frac"]) or \
+        # Per-visit values: one heterogeneity per visit (T_het, het_cov_frac), none shared.
+        # The device bins D S_phot / S_mix weighted by S_mix, so a heterogeneity enters a bin
+        # only through its integrated S_mix: each visit rescales its binned depths exactly
+        # (_visit_factors)
+        visits = p.get("transit_visits") or {}
+        self.visit_hets = {}
+        for visit, rows in visits.items():
+            if any(visit + "." + n in names or p[visit + "." + n] is not None
+                   for n in ("T_het2", "het2_cov_frac")) or \
+               not all(visit + "." + n in names for n in ("T_het", "het_cov_frac")):
+                raise ValueError("Batched likelihood supports per-visit T_het and het_cov_frac only")
+            self.visit_hets[visit] = rows
+        if self.visit_hets and ({"T_het", "het_cov_frac", "T_het2", "het2_cov_frac"} & names or
+                                p["het_cov_frac"] or p.get("het2_cov_frac")):
+            raise ValueError("Per-visit heterogeneities with shared ones are not batched")
+        if np.ndim(p["T_het"]) or np.ndim(p["het_cov_frac"]) or \
            np.ndim(p.get("T_het2")) or np.ndim(p.get("het2_cov_frac")):
             raise ValueError("Batched likelihood supports up to two heterogeneities without "
-                             "per-visit values")
+                             "per-point values")
         supported = {"Rp", "Mp", "T_star", "T_het", "het_cov_frac", "T_het2", "het2_cov_frac",
                      "log_P_quench", "error_excess"}
+        supported.update(v + "." + n for v in self.visit_hets for n in ("T_het", "het_cov_frac"))
         if self.profile_type == "guillot":
             supported.update(("log_k_th", "T_int"))
         if not self.free_vmr:
@@ -203,6 +219,13 @@ class BatchedLikelihood:
         self.cloudtop_range = (float(transit_calc.atm.P_grid.min()),
                                float(transit_calc.atm.P_grid.max()))
         self.data = transit_calc.atm.device_data()
+        if self.visit_hets:
+            if p["T_star"] is None or self.data.bin_idx is None:
+                raise ValueError("Per-visit heterogeneities need T_star and binned depths")
+            # Bin-integrated stellar spectra on the temperature grid (linear in T, as interp1d)
+            spectra = np.asarray(self.data.stellar_spectra, dtype=float)
+            weights = np.asarray(self.data.bin_w, dtype=float)
+            self.binned_stellar = np.einsum("tbw,bw->tb", spectra[:, np.asarray(self.data.bin_idx)], weights)
         self.forward = make_forward(cfg, dual=self.dual, with_vmrs=self.gases is not None)
         self.last_depths = None
         self.last_reasons = None
@@ -394,6 +417,9 @@ class BatchedLikelihood:
             else np.zeros(size)
         fallback |= (het2_cov_frac != 0.0) != self.cfg.has_het2
         fallback |= np.any(sort_layers != self.cfg.sort_layers, axis=1)
+        for visit in self.visit_hets:   # the device grid only (as T_star)
+            t_het = column(visit + ".T_het").astype(np.float32)
+            fallback |= (t_het < self.stellar_temps[0]) | (t_het > self.stellar_temps[-1])
         fallback &= np.all(np.isfinite(rows), axis=1) & within_limits
         reasons[fallback] = "scalar"
         valid = reasons == ""
@@ -441,6 +467,27 @@ class BatchedLikelihood:
         cov = clouds[:, :, None]
         return cov * parts[:, :, 0] + (1 - cov) * parts[:, :, 1]
 
+    def _visit_factors(self, values, indices):
+        """(rows, bins): S_phot / S_mix of each visit's heterogeneity, integrated over each bin."""
+        temps = np.asarray(self.stellar_temps, dtype=float)
+
+        def binned(T):
+            k = np.clip(np.searchsorted(temps, T, side="right") - 1, 0, len(temps) - 2)
+            x = ((T - temps[k]) / (temps[k + 1] - temps[k]))[:, None]
+            return self.binned_stellar[k] * (1 - x) + self.binned_stellar[k + 1] * x
+
+        def column(name):
+            value = np.asarray(values[name], dtype=float)
+            return np.full(len(indices), value) if value.ndim == 0 else value[indices]
+
+        factors = np.ones((len(indices), len(self.depths)))
+        phot = binned(column("T_star"))
+        for visit, (start, end) in self.visit_hets.items():
+            f = column(visit + ".het_cov_frac")[:, None]
+            het = binned(column(visit + ".T_het"))
+            factors[:, start:end] = (phot / ((1 - f) * phot + f * het))[:, start:end]
+        return factors
+
     def finish(self, rows, raw, indices, values, clouds, fraction):
         """Keep mixing, time shifts and the final likelihood in float64."""
         if not self.vectorized_finish:
@@ -453,6 +500,8 @@ class BatchedLikelihood:
         if not len(indices):
             return result
         limbs = self._limbs(raw[good], clouds[indices])
+        if self.visit_hets:
+            limbs = limbs * self._visit_factors(values, indices)[:, None]
         self.last_depths[indices] = limbs
         result[indices] = self._finish_from_limbs(
             limbs, indices, values, fraction[indices])
@@ -536,6 +585,8 @@ class BatchedLikelihood:
             if np.any(raw[j, :, -2] != 0):
                 continue
             limbs = self._limbs(raw[j:j + 1], clouds[i:i + 1])[0]
+            if self.visit_hets:
+                limbs = limbs * self._visit_factors(values, [i])
             limb_depths[i] = limbs
             if self.one_d:
                 calculated = limbs[0].copy()
