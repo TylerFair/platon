@@ -357,11 +357,13 @@ class CombinedRetriever:
                     lanes = transit_calc.compute_depths(transit_profile, _prepare_only=True,
                                                         **options)
 
-                    def finish(depths):
+                    def finish(depths, return_blocks=False):
                         if len(depths) == 1:
                             add_transit(depths[0], None)
                         else:
                             add_transit(*combine_limbs(*depths, transit_profile.cold_fraction))
+                        if return_blocks:
+                            return blocks
                         return self._score_blocks(params, params_dict, fit_info, blocks)
 
                     return lanes, finish

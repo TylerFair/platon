@@ -120,8 +120,15 @@ def test_native(tmp_path, monkeypatch, batch):
     assert result.equal_samples.shape == (64, 2) and result.samples.shape == (1024, 1)
     final = result.is_diagnostics["attempts"][-1]
     assert final["passed"] and final["stage"] == "final"
+    report = result.is_diagnostics
     if batch:
-        assert result.is_diagnostics["batch_counts"]["mapped"] == 1280
+        assert report["batch_counts"]["mapped"] == 1280
+        assert report["simulation_counts"] == {"mapped": 48}
+    seconds = report["seconds"]
+    assert set(seconds) == {"simulate", "train", "importance", "total"}
+    assert all(t > 0 for t in seconds.values())
+    assert seconds["total"] >= seconds["simulate"] + seconds["train"] + seconds["importance"]
+    assert final["seconds"]["importance"] <= seconds["importance"]
     Plotter.plot_retrieval_corner(result)
     Plotter.plot_retrieval_transit_spectrum(result)
     Plotter.plot_retrieval_TP_profiles(result, plot_samples=True)

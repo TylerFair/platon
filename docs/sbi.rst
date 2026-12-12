@@ -102,7 +102,12 @@ in ``equal_samples``. When integration is active, ``sampled_fit_info`` records
 the reduced order and ``best_fit_nuisance`` labels successive conditional
 medians at the best marginal sample. These do not give a joint MAP.
 The default is no integration. ``batch_size`` opts into mapped transit
-scoring. Simulation and reconstruction use scalar forward calls.
+forward calls for simulation and scoring (they give the same spectra as the
+scalar calls). Reconstruction uses scalar forward calls.
+``report["seconds"]`` splits the wall time into simulation, training and
+importance sampling (each attempt also has its own ``seconds``), and
+``report["batch_counts"]`` and ``report["simulation_counts"]`` count mapped
+and scalar rows.
 
 Fallback
 --------

@@ -22,7 +22,8 @@ def simulate(target, rng, n, proposal=None):
     Restore integrated coordinates with independent prior draws. Sampled
     nuisance coordinates stay tied to their original row, including shared
     names. The scalar likelihood builds the same means and variances for
-    transit, timing and eclipse as it uses for inference.
+    transit, timing and eclipse as it uses for inference. With batch_size,
+    the forward calls are mapped and give the same blocks.
     """
     if proposal is None:
         u = rng.random((n, target.dim))
@@ -36,10 +37,18 @@ def simulate(target, rng, n, proposal=None):
         cube[:, full.fit_param_names.index(name)] = u[:, i]
     obs = observations(target)
     features = np.empty((n, len(obs)))
-    for i, row in enumerate(full._from_unit_interval_batch(cube)):
+    rows = full._from_unit_interval_batch(cube)
+    if target.simulator is not None:
+        # Mapped forward calls, then the same per-row noise draws in order.
+        mapped = np.full(n, -np.inf, dtype=object)
+        mapped[valid] = target.simulator.blocks(rows[valid])
+    for i, row in enumerate(rows):
         if not valid[i]:
             continue
-        blocks = target.scalar(row, fit_info=full, _return_blocks=True)
+        if target.simulator is not None:
+            blocks = mapped[i]
+        else:
+            blocks = target.scalar(row, fit_info=full, _return_blocks=True)
         if np.isscalar(blocks):
             valid[i] = False
             continue

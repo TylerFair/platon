@@ -109,3 +109,25 @@ def test_validation_chunks():
     assert abs(direct) > 1e-3
     with pytest.raises(ValueError):
         train(u, features, rng, steps=3, held_out=np.ones(23, bool))
+
+
+@pytest.mark.parametrize("proposal", [False, True])
+def test_mapped_simulation(proposal):
+    """batch_size maps the forward calls and leaves every simulation unchanged."""
+    from .test_sbi_driver import example
+    r, args = example()
+    data, fit = args[:6], args[6]
+    scalar = Target(r, data, fit, marginalize_nuisance=True)
+    mapped = Target(r, data, fit, marginalize_nuisance=True, batch_size=8)
+    q = None
+    if proposal:  # includes rejected probit trials, which never reach the simulator
+        rng = np.random.default_rng(1)
+        u, f = simulate(scalar, rng, 64)
+        model, _ = train(u, f, rng, steps=20, batch=16, architecture=ARCH)
+        q = freeze(model, f[0], rng, 256)
+    a = simulate(scalar, np.random.default_rng(4), 37, q)
+    b = simulate(mapped, np.random.default_rng(4), 37, q)
+    np.testing.assert_array_equal(a[0], b[0])
+    np.testing.assert_array_equal(a[1], b[1])
+    assert mapped.simulator.counts == {"mapped": len(b[0])}
+    assert mapped.batch.counts == {}

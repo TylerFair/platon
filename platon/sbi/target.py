@@ -18,10 +18,14 @@ class Target:
         self.scalar = retriever._make_ln_like(
             data, self.fit, include_condensation, zero_opacities,
             transit_throughputs, eclipse_throughputs)
-        self.batch = None
+        self.batch = self.simulator = None
         if batch_size is not None:
             self.batch = retriever._batched_ln_like(
                 *self.scalar.calculators, self.fit, data[1], data[2], data[4], data[5],
+                zero_opacities, batch_size)
+            # Simulations keep every nuisance coordinate explicit.
+            self.simulator = retriever._batched_ln_like(
+                *self.scalar.calculators, self.full, data[1], data[2], data[4], data[5],
                 zero_opacities, batch_size)
 
     def physical(self, cube):

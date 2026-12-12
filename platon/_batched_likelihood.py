@@ -31,14 +31,25 @@ class BatchedLikelihood:
                          if "sector1.fraction" in fit.fit_param_names else None)
 
     def __call__(self, rows):
+        return self._run(rows, np.full(len(rows), -np.inf), False)
+
+    def blocks(self, rows):
+        """Residual blocks of each row as the scalar _return_blocks gives them.
+
+        Rejected rows give -inf. Used to simulate, never to score.
+        """
+        out = np.empty(len(rows), dtype=object)
+        out[:] = -np.inf
+        return self._run(rows, out, True)
+
+    def _run(self, rows, scores, blocks):
         rows = np.asarray(rows)
         if rows.ndim != 2 or rows.shape[1] != len(self.fit.fit_param_names):
             raise ValueError("Expected (n_points, n_params) likelihood input")
-        scores = np.full(len(rows), -np.inf)
         self.last_reasons = np.full(len(rows), "rejected", dtype=object)
         for i in range(0, len(rows), self.batch_size):
             sl = slice(i, i+self.batch_size)
-            self._chunk(rows[sl], scores[sl], self.last_reasons[sl])
+            self._chunk(rows[sl], scores[sl], self.last_reasons[sl], blocks)
         self.counts.update(self.last_reasons)
         return scores
 
@@ -46,7 +57,7 @@ class BatchedLikelihood:
     def n_fallback(self):
         return sum(n for key, n in self.counts.items() if key.startswith("scalar_"))
 
-    def _chunk(self, rows, scores, reasons):
+    def _chunk(self, rows, scores, reasons, blocks=False):
         groups = defaultdict(list)
         pending = {}
         for i, row in enumerate(rows):
@@ -55,7 +66,7 @@ class BatchedLikelihood:
                 reason = "endpoint"
             if reason:
                 reasons[i] = "scalar_" + reason
-                scores[i] = self.scalar(row)
+                scores[i] = self.scalar(row, _return_blocks=blocks)
                 continue
             request = self.scalar(row, _prepare_only=True)
             if np.isscalar(request):
@@ -80,5 +91,5 @@ class BatchedLikelihood:
 
         for i, (depths, finish) in pending.items():
             if all(d is not None for d in depths):
-                scores[i] = finish(depths)
+                scores[i] = finish(depths, return_blocks=blocks)
                 reasons[i] = "mapped"

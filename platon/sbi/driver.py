@@ -1,5 +1,6 @@
 """Bounded proposal adaptation followed by one independent evaluation."""
 from dataclasses import dataclass, replace
+from time import perf_counter
 
 import numpy as np
 from scipy.special import softmax
@@ -61,6 +62,7 @@ def run(retriever, data, fit_info, *, budget=None, criteria=None, seed=0, region
     from .proposal import freeze
     from .training import holdout, observations, simulate, train
 
+    start = perf_counter()
     budget = budget or Budget()
     criteria = criteria or Criteria()
     if num_final_samples < 2:
@@ -90,6 +92,13 @@ def run(retriever, data, fit_info, *, budget=None, criteria=None, seed=0, region
     obs = observations(target)
     model = proposal = None
     result = None
+    seconds = dict(simulate=0., train=0., importance=0.)
+
+    def clock(attempt, stage, since):
+        now = perf_counter()
+        attempt.setdefault("seconds", {})[stage] = now - since
+        seconds[stage] += now - since
+        return now
     # Fine-tune on every simulation so far. Training only on draws from a
     # narrow proposal would narrow the next proposal further. Each simulation
     # keeps its training or validation role in every round.
@@ -97,8 +106,10 @@ def run(retriever, data, fit_info, *, budget=None, criteria=None, seed=0, region
     for i in range(budget.rounds):
         attempt = dict(stage="pilot", round=i+1, trials=budget.simulations)
         report["attempts"].append(attempt)
+        t = perf_counter()
         try:
             u, f = simulate(target, rng, budget.simulations, proposal)
+            t = clock(attempt, "simulate", t)
             attempt["valid"] = len(u)
             pool_u.append(u)
             pool_f.append(f)
@@ -112,10 +123,12 @@ def run(retriever, data, fit_info, *, budget=None, criteria=None, seed=0, region
                 u, f, rng, steps=budget.steps, model=model, architecture=arch,
                 checkpoint=checkpoint, held_out=np.concatenate(pool_h),
                 patience=budget.patience)
+            t = clock(attempt, "train", t)
             proposal = freeze(model, obs, rng, budget.pilot_draws)
             attempt.update(estimate(target, proposal, seed=int(rng.integers(2**63)),
                                     n=budget.pilot_draws, replicates=budget.replicates,
                                     regions=regions, criteria=pilot_criteria))
+            clock(attempt, "importance", t)
             if attempt["passed"]:
                 break
         except FloatingPointError as exc:
@@ -124,6 +137,7 @@ def run(retriever, data, fit_info, *, budget=None, criteria=None, seed=0, region
     if proposal is not None:
         attempt = dict(stage="final")
         report["attempts"].append(attempt)
+        t = perf_counter()
         try:
             attempt.update(estimate(target, proposal, seed=final.generate_state(4),
                                     n=budget.draws, replicates=budget.replicates,
@@ -131,9 +145,12 @@ def run(retriever, data, fit_info, *, budget=None, criteria=None, seed=0, region
             result = attempt["pooled"]
         except FloatingPointError as exc:
             attempt.update(passed=False, error=str(exc))
+        clock(attempt, "importance", t)
+    report["seconds"] = dict(seconds, total=perf_counter()-start)
     if target.batch is not None:
         report["batch_counts"] = dict(target.batch.counts)
         report["n_scalar_fallback"] = target.batch.n_fallback
+        report["simulation_counts"] = dict(target.simulator.counts)
     report["simulation_trials"] = sum(a.get("trials", 0) for a in report["attempts"])
     report["is_calls"] = sum(stream["diagnostics"].get("evaluated", 0)
                              for item in report["attempts"] for stream in item.get("streams", []))
@@ -142,7 +159,12 @@ def run(retriever, data, fit_info, *, budget=None, criteria=None, seed=0, region
         if fallback_calls is None:
             raise DiagnosticsError("IS diagnostics failed. Inspect is_diagnostics.", report)
         kind = "nautilus"
-        result = _fallback(target, report, fallback_calls, int(independent.generate_state(1)[0]))
+        t = perf_counter()
+        try:
+            result = _fallback(target, report, fallback_calls,
+                               int(independent.generate_state(1)[0]))
+        finally:
+            report["seconds"]["fallback"] = perf_counter()-t
     else:
         result = dict(result, logz=np.atleast_1d(result["logz"]),
                       n_eff=1/np.sum(result["weights"]**2))
