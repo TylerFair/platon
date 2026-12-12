@@ -647,6 +647,18 @@ class CombinedRetriever:
         return hets
 
     @staticmethod
+    def _het_factors(atm, T_star, hets):
+        """Per-bin eps = S_phot / S_mix (AtmosphereSolver.binned_het_factors) of
+        _visit_hets' heterogeneities, or None without any (or without T_star)."""
+        pairs = [(T_star if hets[T] is None else hets[T], hets[f])
+                 for T, f in (("T_het", "het_cov_frac"), ("T_het2", "het2_cov_frac"))
+                 if hets[f] is not None and np.any(np.asarray(hets[f]) != 0)]
+        if T_star is None or not pairs:
+            return None
+        temps = atm.raw["stellar_temps"]   # prepare_forward_inputs' stellar_in_grid
+        return atm.binned_het_factors(T_star, pairs, temps[0] <= np.float32(T_star) <= temps[-1])
+
+    @staticmethod
     def convert_clr_to_vmr(clrs):
         clr_bkg = -np.sum(clrs)
         clrs_with_bkg = np.append(clrs, clr_bkg)
@@ -767,10 +779,9 @@ class CombinedRetriever:
                         params_dict)
                 self._check_profile(transit_profile)
 
+                hets = self._visit_hets(params_dict, len(measured_transit_depths))
                 _, transit_depths, transit_info = transit_calc.compute_depths(
-                    transit_profile, cloud_fraction=cloud_fraction,
-                    **self._visit_hets(params_dict, len(measured_transit_depths)),
-                    **depth_kwargs)
+                    transit_profile, cloud_fraction=cloud_fraction, **hets, **depth_kwargs)
                 self._apply_offsets(transit_depths, params_dict, "transit")
                 residuals = transit_depths - measured_transit_depths
                 errors = np.sqrt(measured_transit_errors**2 + self._excess_squared(
@@ -783,6 +794,12 @@ class CombinedRetriever:
                     leading, trailing = transit_info["cold_depths"], transit_info["hot_depths"]
                     if not transit_profile.cold_leads:
                         leading, trailing = trailing, leading
+                    # Unocculted heterogeneities scale the whole light curve, and with it a
+                    # fit's sensitivity to the limb asymmetry, so the shift follows the
+                    # uncorrected limb depths D / eps (binned exactly, binned_het_factors)
+                    eps = self._het_factors(transit_calc.atm, params_dict["T_star"], hets)
+                    if eps is not None:
+                        leading, trailing = leading / eps, trailing / eps
                     shifts = params_dict["time_shift_coefficients"] * (np.sqrt(trailing) - np.sqrt(leading))
                     response = params_dict.get("time_shift_fraction_response")
                     if response is not None:   # sector1, the leading limb, covers this fraction

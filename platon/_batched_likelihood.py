@@ -124,7 +124,7 @@ class BatchedLikelihood:
         # Per-visit values: one heterogeneity per visit (T_het, het_cov_frac), none shared.
         # The device bins D S_phot / S_mix weighted by S_mix, so a heterogeneity enters a bin
         # only through its integrated S_mix: each visit rescales its binned depths exactly
-        # (_visit_factors)
+        # (_het_factors)
         visits = p.get("transit_visits") or {}
         self.visit_hets = {}
         for visit, rows in visits.items():
@@ -219,13 +219,8 @@ class BatchedLikelihood:
         self.cloudtop_range = (float(transit_calc.atm.P_grid.min()),
                                float(transit_calc.atm.P_grid.max()))
         self.data = transit_calc.atm.device_data()
-        if self.visit_hets:
-            if p["T_star"] is None or self.data.bin_idx is None:
-                raise ValueError("Per-visit heterogeneities need T_star and binned depths")
-            # Bin-integrated stellar spectra on the temperature grid (linear in T, as interp1d)
-            spectra = np.asarray(self.data.stellar_spectra, dtype=float)
-            weights = np.asarray(self.data.bin_w, dtype=float)
-            self.binned_stellar = np.einsum("tbw,bw->tb", spectra[:, np.asarray(self.data.bin_idx)], weights)
+        if self.visit_hets and (p["T_star"] is None or self.data.bin_idx is None):
+            raise ValueError("Per-visit heterogeneities need T_star and binned depths")
         self.forward = make_forward(cfg, dual=self.dual, with_vmrs=self.gases is not None)
         self.last_depths = None
         self.last_reasons = None
@@ -467,26 +462,32 @@ class BatchedLikelihood:
         cov = clouds[:, :, None]
         return cov * parts[:, :, 0] + (1 - cov) * parts[:, :, 1]
 
-    def _visit_factors(self, values, indices):
-        """(rows, bins): S_phot / S_mix of each visit's heterogeneity, integrated over each bin."""
-        temps = np.asarray(self.stellar_temps, dtype=float)
-
-        def binned(T):
-            k = np.clip(np.searchsorted(temps, T, side="right") - 1, 0, len(temps) - 2)
-            x = ((T - temps[k]) / (temps[k + 1] - temps[k]))[:, None]
-            return self.binned_stellar[k] * (1 - x) + self.binned_stellar[k + 1] * x
+    def _het_factors(self, values, indices):
+        """(rows, bins): S_phot / S_mix of the heterogeneities, shared or each visit's,
+        integrated over each bin (AtmosphereSolver.binned_het_factors), or None without any."""
+        if not (self.visit_hets or self.cfg.has_het or self.cfg.has_het2):
+            return None
 
         def column(name):
             value = np.asarray(values[name], dtype=float)
-            return np.full(len(indices), value) if value.ndim == 0 else value[indices]
+            return (np.full(len(indices), value) if value.ndim == 0 else value[indices])[:, None]
 
-        factors = np.ones((len(indices), len(self.depths)))
-        phot = binned(column("T_star"))
-        for visit, (start, end) in self.visit_hets.items():
-            f = column(visit + ".het_cov_frac")[:, None]
-            het = binned(column(visit + ".T_het"))
-            factors[:, start:end] = (phot / ((1 - f) * phot + f * het))[:, start:end]
-        return factors
+        t_star = column("T_star")
+        if self.visit_hets:
+            # One value per bin: the shared T_star and no heterogeneity outside the visits
+            t_het = np.repeat(t_star, len(self.depths), axis=1)
+            f = np.zeros_like(t_het)
+            for visit, (start, end) in self.visit_hets.items():
+                t_het[:, start:end] = column(visit + ".T_het")
+                f[:, start:end] = column(visit + ".het_cov_frac")
+            hets = [(t_het, f)]
+        else:
+            # Rows match the template's branches (prepare), so its heterogeneities
+            hets = [(t_star if values[T] is None else column(T), column(f))
+                    for T, f, present in (("T_het", "het_cov_frac", self.cfg.has_het),
+                                          ("T_het2", "het2_cov_frac", self.cfg.has_het2))
+                    if present]
+        return self.calc.atm.binned_het_factors(t_star, hets, self.cfg.stellar_in_grid)
 
     def finish(self, rows, raw, indices, values, clouds, fraction):
         """Keep mixing, time shifts and the final likelihood in float64."""
@@ -500,14 +501,15 @@ class BatchedLikelihood:
         if not len(indices):
             return result
         limbs = self._limbs(raw[good], clouds[indices])
+        factors = self._het_factors(values, indices)
         if self.visit_hets:
-            limbs = limbs * self._visit_factors(values, indices)[:, None]
+            limbs = limbs * factors[:, None]
         self.last_depths[indices] = limbs
         result[indices] = self._finish_from_limbs(
-            limbs, indices, values, fraction[indices])
+            limbs, indices, values, fraction[indices], factors)
         return result
 
-    def _finish_from_limbs(self, limbs, indices, values, fraction):
+    def _finish_from_limbs(self, limbs, indices, values, fraction, factors=None):
         """Vectorize offset-only nuisance integration over rows, in float64.
 
         Cumulative sums preserve _nuisance_ln_like's sequential bincount
@@ -539,7 +541,10 @@ class BatchedLikelihood:
         errors = np.sqrt(self.errors**2 + excess[:, None])
         blocks = {"transit": (calculated - self.depths, errors)}
         if values.get("time_shifts") is not None:
-            shifts = values["time_shift_coefficients"] * (np.sqrt(limbs[:, 1]) - np.sqrt(limbs[:, 0]))
+            leading, trailing = limbs[:, 0], limbs[:, 1]
+            if factors is not None:   # the uncorrected limb depths (CombinedRetriever._ln_like)
+                leading, trailing = leading / factors, trailing / factors
+            shifts = values["time_shift_coefficients"] * (np.sqrt(trailing) - np.sqrt(leading))
             if values.get("time_shift_fraction_response") is not None:
                 shifts = shifts * np.interp(leading_fraction, *values["time_shift_fraction_response"])[:, None]
             apply_offsets(shifts, "time_shift")
@@ -585,8 +590,9 @@ class BatchedLikelihood:
             if np.any(raw[j, :, -2] != 0):
                 continue
             limbs = self._limbs(raw[j:j + 1], clouds[i:i + 1])[0]
+            factors = self._het_factors(values, [i])
             if self.visit_hets:
-                limbs = limbs * self._visit_factors(values, [i])
+                limbs = limbs * factors
             limb_depths[i] = limbs
             if self.one_d:
                 calculated = limbs[0].copy()
@@ -602,7 +608,10 @@ class BatchedLikelihood:
             errors = np.sqrt(self.errors**2 + p["error_excess"]**2)
             blocks = {"transit": (calculated - self.depths, errors)}
             if p.get("time_shifts") is not None:
-                shifts = p["time_shift_coefficients"] * (np.sqrt(limbs[1]) - np.sqrt(limbs[0]))
+                leading, trailing = limbs[0], limbs[1]
+                if factors is not None:   # the uncorrected limb depths (CombinedRetriever._ln_like)
+                    leading, trailing = leading / factors[0], trailing / factors[0]
+                shifts = p["time_shift_coefficients"] * (np.sqrt(trailing) - np.sqrt(leading))
                 if p.get("time_shift_fraction_response") is not None:
                     shifts = shifts * np.interp(p["sector1.fraction"], *p["time_shift_fraction_response"])
                 self.retriever._apply_offsets(shifts, p, "time_shift")

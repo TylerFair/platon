@@ -637,6 +637,53 @@ class AtmosphereSolver:
         correction_factors = unspotted_spectrum / stellar_spectrum
         return stellar_spectrum, correction_factors
 
+    def binned_het_factors(self, T_star, hets, in_grid=True):
+        """eps = S_phot / S_mix: the unspotted stellar spectrum over the one with
+        unocculted heterogeneities, each integrated over a bin with the device's
+        gather and weights (_bin_average).  The device bins D S_phot / S_mix
+        weighted by S_mix, i.e. sum(D S_phot) / sum(S_mix), so binned depths with
+        heterogeneities are those without them, sum(D S_phot) / sum(S_phot),
+        times eps exactly.
+
+        hets: (T, f) pairs (T_het, het_cov_frac, then T_het2, het2_cov_frac);
+        T_star and each value broadcast against the bins, e.g. (rows, 1) or one
+        per bin.  in_grid picks the stellar grid (linear in T, clamped at its
+        ends, as interp1d) or a blackbody, as the forward configuration does."""
+        dd = self.device_data()
+        if getattr(self, "_binned_stellar_data", None) is not dd:
+            lam = np.asarray(dd.lambda_grid, dtype=float)
+            if dd.bin_idx is None:
+                idx = np.arange(len(lam))[:, None]
+                weights = np.ones((len(lam), 1))
+            else:
+                idx = np.asarray(dd.bin_idx)
+                weights = np.asarray(dd.bin_w, dtype=float)
+            spectra = np.asarray(dd.stellar_spectra, dtype=float)
+            self._binned_stellar = (np.einsum("tbw,bw->tb", spectra[:, idx], weights),
+                                    lam[idx], weights)
+            self._binned_stellar_data = dd
+        table, lam, weights = self._binned_stellar
+        temps = np.asarray(dd.stellar_temps, dtype=float)
+        bins = np.arange(table.shape[1])
+
+        def binned(T):
+            T = np.asarray(T, dtype=float)
+            T = np.broadcast_to(T, np.broadcast_shapes(T.shape, bins.shape))
+            if not in_grid:
+                return np.sum(np.pi * planck_np(lam, T[..., None]) * weights, axis=-1)
+            k = np.clip(np.searchsorted(temps, T, side="right") - 1, 0, len(temps) - 2)
+            x = np.clip((T - temps[k]) / (temps[k + 1] - temps[k]), 0.0, 1.0)
+            return table[k, bins] * (1 - x) + table[k + 1, bins] * x
+
+        phot = binned(T_star)
+        unspotted = 1.0   # (1 - f - f2) S_phot + f S_het + f2 S_het2, as _stellar_spectrum
+        for _, f in hets:
+            unspotted = unspotted - np.asarray(f, dtype=float)
+        mix = unspotted * phot
+        for T, f in hets:
+            mix = mix + np.asarray(f, dtype=float) * binned(T)
+        return phot / mix
+
     # ------------------------------------------------------------------
     # Mie scattering (host side; effective cross sections are passed into
     # the JIT core as an input array)

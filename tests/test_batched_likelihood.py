@@ -50,6 +50,7 @@ class TestBatchedLikelihood(unittest.TestCase):
                                         sort_layers=True)
         evaluator.stellar_temps = np.array([2300., 12000.])
         evaluator.cloudtop_range = (1e-4, 1e8)
+        evaluator.visit_hets = {}
         packed, _, valid, fallback, _, _, _, _ = evaluator.prepare(rows)
         offset = fm.SC_N_SCALARS + fm.IX_N_INTS
         n_clamped = 0
@@ -108,6 +109,8 @@ class TestBatchedLikelihood(unittest.TestCase):
             evaluator.errors = rng.uniform(80e-6, 150e-6, nbin)
             evaluator.vectorized_finish = True
             evaluator.dual = True
+            evaluator.visit_hets = {}
+            evaluator.cfg = SimpleNamespace(has_het=False, has_het2=False)
             expected = evaluator._finish_scalar(
                 rows, raw, indices, values, clouds, fractions)
             depths = evaluator.last_depths.copy()
@@ -336,6 +339,76 @@ class TestBatchedLikelihood(unittest.TestCase):
             self.assertGreater(np.isfinite(expected).sum(), 8, label)
             np.testing.assert_array_equal(actual, expected, err_msg=label)
             self.assertGreater(np.sum(batch.last_reasons == ""), 8, label)
+
+    def test_matches_scalar_heterogeneities_time_shifts(self):
+        """Two-sector time shifts with unocculted heterogeneities, shared (one or
+        two, exactly) or per visit (whose batched depths rescale on the host,
+        ~1e-6 relative): batched rows equal _ln_like."""
+        low, high, depths, errors = np.loadtxt(
+            "tests/testing_data/hd209458b_transit_depths", unpack=True)
+        bins = np.array([low, high]).T
+        n = len(depths)
+        calc = TransitDepthCalculator()
+        calc.change_wavelength_bins(bins)
+        retriever = CombinedRetriever()
+        rng = np.random.default_rng(2611)
+        Rs, a = 1.19 * R_sun, 7e9
+        shared = dict(T_star=6000, Rs=Rs, a=a, Mp=0.73 * M_jup, Rp=1.4 * R_jup,
+                      log_k_th=-2, T_int=100)
+        sectors = [TerminatorSector(Profile.guillot(**shared, beta=beta, log_gamma=-1),
+                                    cloudtop_pressure=1e5) for beta in (.7, .9)]
+        visits = {"visit1": (0, n // 2), "visit2": (n // 2, n)}
+        # Data near the template model: depths and shifts with T_het = 5500 K at 5%
+        template = TwoSectorTerminator(*sectors)
+        _, model, info = calc.compute_depths(template, Rs, 0.73 * M_jup, 1.4 * R_jup, T_star=6000,
+                                             T_het=5500, het_cov_frac=.05, logZ=1, CO_ratio=.5)
+        depths = model + errors * rng.normal(size=n)
+        shifts = 3e3 * (np.sqrt(info["hot_depths"]) - np.sqrt(info["cold_depths"])) / 1.02 + \
+            10 * rng.normal(size=n)
+        for case in ("one", "two", "visits"):
+            kwargs, priors = {}, {}
+            if case == "visits":
+                kwargs["transit_visits"] = visits
+                for visit in visits:
+                    priors.update({visit + ".T_het": (4500, 5900), visit + ".het_cov_frac": (0, .3)})
+            else:
+                kwargs.update(T_het=5500, het_cov_frac=.05)
+                priors.update(T_het=(4500, 5900), het_cov_frac=(0, .3))
+                if case == "two":
+                    kwargs.update(T_het2=6300, het2_cov_frac=.05)
+                    priors.update(T_het2=(6100, 7000), het2_cov_frac=(0, .2))
+            full = CombinedRetriever.get_default_fit_info(
+                Rs=Rs, Mp=0.73 * M_jup, Rp=1.4 * R_jup, T_star=6000, logZ=1, CO_ratio=.5,
+                transit_terminator=template, a=a,
+                time_shifts=shifts, time_shift_errors=np.full(n, 10.),
+                time_shift_coefficients=np.full(n, 3e3),
+                time_shift_offsets={"t0": (0, n)}, **kwargs)
+            for sector in ("sector1.", "sector2."):
+                for name, bounds in {"beta": (.6, 1.), "log_gamma": (-1.5, 0)}.items():
+                    full.add_uniform_fit_param(sector + name, *bounds)
+            for name, bounds in dict(priors, Rp=(1.3 * R_jup, 1.5 * R_jup), logZ=(-1, 2),
+                                     t0=(-50, 50)).items():
+                full.add_uniform_fit_param(name, *bounds)
+            full.add_gaussian_fit_param("T_star", 100)
+            for marginalize in (False, True):
+                fit = CombinedRetriever._marginalize(full) if marginalize else full
+                label = "{} heterogeneities, marginalized {}".format(case, marginalize)
+                batch = retriever._batched_ln_like(calc, None, fit, depths, errors, None, None,
+                                                   batch_size=16)
+                self.assertIsNotNone(batch, label)
+                rows = np.array([fit._from_unit_interval_array(u) for u in
+                                 rng.uniform(.02, .98, (24, len(fit.fit_param_names)))])
+                expected = np.array([retriever._ln_like(row, calc, None, fit, depths, errors,
+                                                        None, None) for row in rows])
+                actual = batch(rows)
+                self.assertGreater(np.sum(batch.last_reasons == ""), 8, label)
+                if case == "visits":
+                    np.testing.assert_array_equal(np.isfinite(actual), np.isfinite(expected))
+                    finite = np.isfinite(expected)
+                    np.testing.assert_allclose(actual[finite], expected[finite],
+                                               rtol=1e-5, err_msg=label)
+                else:
+                    np.testing.assert_array_equal(actual, expected, err_msg=label)
 
     def test_matches_scalar_vmrs_on_equilibrium(self):
         """Free constant VMRs on top of equilibrium chemistry (shared or per

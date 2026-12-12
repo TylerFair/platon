@@ -592,6 +592,49 @@ class TestTwoSectorForwardModel(unittest.TestCase):
                 np.testing.assert_allclose(info[name], [second_info[name][0],
                                            first_info[name][1], second_info[name][2]])
 
+    def test_time_shifts_with_unocculted_heterogeneities(self):
+        """Unocculted heterogeneities scale the whole light curve, and a symmetric
+        fit's timing sensitivity with it, so time shifts follow the limb depths
+        without them (same T_star), while the transit depths keep the correction."""
+        from platon.combined_retriever import CombinedRetriever
+        retriever = CombinedRetriever()
+        model = TwoSectorTerminator(
+            TerminatorSector(isothermal(900), 1e3), TerminatorSector(isothermal(1400), 1e6))
+        args = (model, self.Rs, self.Mp, self.Rp)
+        _, _, plain = self.calculator.compute_depths(*args, T_star=5000)
+        coefficients = np.array([2.8e3, 2.9e3, 3e3])
+        expected = coefficients * (np.sqrt(plain["hot_depths"]) - np.sqrt(plain["cold_depths"]))
+        visits = {"v1": (0, 1), "v2": (1, 3)}
+        cases = {
+            "T_het = T_star": (dict(T_het=5000, het_cov_frac=0.2), {}),
+            "spot": (dict(T_het=4000, het_cov_frac=0.2), {}),
+            "spot and facula": (dict(T_het=4000, het_cov_frac=0.2, T_het2=5600, het2_cov_frac=0.1), {}),
+            "per visit": (dict(transit_visits=visits), {"v1.T_het": 4000, "v1.het_cov_frac": 0.2,
+                                                         "v2.T_het": 4300, "v2.het_cov_frac": 0.1})}
+        for label, (kwargs, visit_values) in cases.items():
+            fit_info = retriever.get_default_fit_info(
+                self.Rs, self.Mp, self.Rp, T_star=5000, transit_terminator=model,
+                time_shifts=np.zeros(3), time_shift_errors=np.ones(3), a=A_ORBIT,
+                time_shift_coefficients=coefficients, **kwargs)
+            for name, value in visit_values.items():
+                fit_info.all_params[name].best_guess = value
+            for name in ("sector1.T", "sector2.T"):
+                fit_info.add_uniform_fit_param(name, 500, 2000)
+            params = [fit_info._get(name) for name in fit_info.fit_param_names]
+            depths, info, _, _, _ = retriever._ln_like(
+                params, self.calculator, None, fit_info, np.full(3, 0.01), np.full(3, 1e-4),
+                None, None, ret_best_fit=True)
+            hets = CombinedRetriever._visit_hets(fit_info._interpret_param_array(params), 3)
+            _, corrected, _ = self.calculator.compute_depths(*args, T_star=5000, **hets)
+            np.testing.assert_allclose(depths, corrected, err_msg=label)
+            np.testing.assert_allclose(info["time_shifts"], expected, rtol=1e-4, err_msg=label)
+            # The shifts of the corrected limb depths are sqrt(eps) too large
+            old = coefficients * (np.sqrt(info["hot_depths"]) - np.sqrt(info["cold_depths"]))
+            if label == "T_het = T_star":
+                np.testing.assert_allclose(old, expected, rtol=1e-4)
+            else:
+                self.assertTrue(np.all(np.abs(old / expected - 1) > 1e-3), label)
+
     def test_guillot_retrieval_likelihood(self):
         try:
             from platon.combined_retriever import CombinedRetriever
