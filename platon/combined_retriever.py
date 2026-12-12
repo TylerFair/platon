@@ -10,7 +10,8 @@ import dynesty.utils
 
 from . import _nuisance
 from .psis import psisloo
-from .transit_depth_calculator import TransitDepthCalculator, combine_limbs
+from .transit_depth_calculator import (TransitDepthCalculator, combine_limbs,
+                                      DEEP_TEMPERATURE_TREATMENTS)
 from .eclipse_depth_calculator import EclipseDepthCalculator
 from ._atmosphere_solver import DEFAULT_OPACITIES, get_species_names
 from .fit_info import FitInfo
@@ -472,10 +473,14 @@ class CombinedRetriever:
                         raise ValueError(f"Missing {kind} data for {field}")
         eq_gases = _eq_gases(full)
         include_opacities = _include_opacities(fit_info, eq_gases)
+        deep = full.all_params["deep_temperatures"].best_guess \
+            if "deep_temperatures" in full.all_params else "reject"
+        if deep != "reject" and eclipse_bins is not None:
+            raise ValueError("deep_temperatures={!r} supports transit depths only".format(deep))
         if transit_bins is not None:
             transit_calc = TransitDepthCalculator(
                 include_condensation=include_condensation,
-                include_opacities=include_opacities,
+                include_opacities=include_opacities, deep_temperatures=deep,
                 **fit_info._stellar_grid_options())
             transit_calc.change_wavelength_bins(transit_bins,
                                                 transit_throughputs)
@@ -973,7 +978,8 @@ class CombinedRetriever:
                              time_shift_coefficients=None, time_shift_offsets=None,
                              time_shift_error_excesses=None, time_shift_slopes=None,
                              time_shift_slope_basis=None,
-                             add_H_minus_absorption=True, **profile_kwargs):
+                             add_H_minus_absorption=True, deep_temperatures="reject",
+                             **profile_kwargs):
         '''Get a :class:`.FitInfo` object filled with best guess values.  A few
         parameters are required, but others can be set to default values if you
         do not want to specify them.  All parameters are in SI.  For 
@@ -1016,6 +1022,12 @@ class CombinedRetriever:
         add_H_minus_absorption : bool, optional
             Enable H-minus absorption in both transit and eclipse calculations
             when atomic hydrogen and electrons are present (default True).
+        deep_temperatures : str, optional
+            "reject" (default) gives zero likelihood to any profile with a
+            layer outside the temperature grid.  "clip_v1" clips layers
+            deeper than both 10 bar and the quench pressure to the grid
+            before this check, as in some earlier analyses.  Transit only.
+            The rejection implies a prior; see the Questions & Answers.
         time_shifts, time_shift_errors, time_shift_coefficients : arrays, optional
             One measured shift (seconds), standard error (seconds) and
             calibrated response (seconds per unit radius ratio difference)
@@ -1082,6 +1094,9 @@ class CombinedRetriever:
         fit_info : :class:`.FitInfo` object
             This object is used to indicate which parameters to fit for, which
             to fix, and what values all parameters should take.'''
+        if deep_temperatures not in DEEP_TEMPERATURE_TREATMENTS:
+            raise ValueError("deep_temperatures must be one of {}".format(
+                DEEP_TEMPERATURE_TREATMENTS))
         if "log_CH4_mult" in profile_kwargs:
             raise ValueError(
                 "log_CH4_mult has been removed; use log_CH4 to set the CH4 "

@@ -18,7 +18,36 @@ in that order.
   ratio from 0.001 to 2, temperature from 100 to 4000 K, and pressure
   from 10^-4 to 10^8 Pa.  If you wander outside these limits, PLATON
   will throw a ValueError (or an AtmosphereError, for temperatures).
-  
+
+* **What happens when the deep atmosphere is hotter than 4000 K?**
+
+  By default the whole profile is rejected: one layer outside the
+  temperature grid raises AtmosphereError, and retrievals give the sample
+  zero likelihood.  Parameterized profiles such as the Guillot profile grow
+  hotter with depth, faster for a larger internal temperature T_int and a
+  larger thermal opacity k_th.  Their deepest layers can leave the grid even
+  when every layer that shapes the spectrum is cool.  Those layers are hidden
+  below the photosphere, but rejecting them removes parameter space all the
+  same.  The prior you actually fit is then the stated prior on T_int, k_th
+  and the other profile parameters, restricted to profiles that stay on the
+  grid all the way down.  The restriction can be large.  In one 1-D Guillot
+  setup for TOI-6894 b it rejected about 80% of the prior volume.  Both the
+  posterior and the evidence refer to that restricted prior, and its edges
+  can look like constraints from the data.
+
+  To reproduce analyses that clipped the hidden layers instead, pass
+  ``deep_temperatures="clip_v1"`` to ``get_default_fit_info`` (or to
+  ``TransitDepthCalculator``).  This clips temperatures to the grid in
+  layers deeper than both 10 bar and the quench pressure, except the first
+  layer below the quench pressure, which enters the interpolation of the
+  quenched abundances.
+  Anything shallower is still checked and rejected.  The radiative transfer
+  uses the clipped temperatures.  Reported and plotted T/P profiles show the
+  unclipped parameterization.  The option is for transit retrievals only.
+  The name carries a version.  A different rule will get a new name, so
+  "clip_v1" in a methods section always means this rule.  Compare evidences
+  only between runs with the same deep-temperature treatment.
+
 * **How do I specify custom abundances and T/P profiles?**
 
   Check out plot_transit_custom_abunds.py and plot_eclipse_custom_abunds.py in examples/

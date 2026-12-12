@@ -17,6 +17,31 @@ def unpack_depths(packed, fraction):
     return depths.astype(float), unbound
 
 
+# Named, versioned treatments of layers outside the temperature grid. Never
+# change the rule behind an existing name; add a new name instead.
+DEEP_TEMPERATURE_TREATMENTS = ("reject", "clip_v1")
+
+
+def clip_deep_temperatures_v1(profile, P_quench, min_temperature, max_temperature):
+    """The "clip_v1" treatment of unobservable deep layers.
+
+    Clip temperatures to [min_temperature, max_temperature] in layers deeper
+    than both 10 bar and P_quench, except the first layer deeper than
+    P_quench, which the quench interpolation uses. Profiles with any
+    nonfinite or nonpositive temperature are returned unchanged, so that
+    they are still rejected. Returns a new Profile on the same pressures.
+    """
+    p = profile.pressures
+    t = profile.temperatures.copy()
+    deep = p > max(1e6, P_quench)
+    i = np.searchsorted(p, P_quench, side="right")
+    if i < len(p):
+        deep[i] = False
+    if np.all(np.isfinite(t) & (t > 0)):
+        t[deep] = np.clip(t[deep], min_temperature, max_temperature)
+    return Profile(p, t)
+
+
 def combine_limbs(cold, hot, fraction):
     return fraction * cold + (1 - fraction) * hot, {"cold_depths": cold, "hot_depths": hot}
 
@@ -24,7 +49,8 @@ def combine_limbs(cold, hot, fraction):
 class TransitDepthCalculator:
     def __init__(self, include_condensation=True, ref_pressure=1e5,
                  include_opacities=DEFAULT_OPACITIES,
-                 downsample=1, stellar_grid=None, logg_star=4.5, feh_star=0.):
+                 downsample=1, stellar_grid=None, logg_star=4.5, feh_star=0.,
+                 deep_temperatures="reject"):
         '''
         All physical parameters are in SI.
 
@@ -41,7 +67,18 @@ class TransitDepthCalculator:
             described in _atmosphere_solver._load_stellar_grid.  Used instead
             of the built-in temperature-only spectra for T_star, T_het and
             T_het2, interpolated to logg_star (cgs) and feh_star.
+        deep_temperatures : str, optional
+            "reject" (default) raises AtmosphereError when any layer of the
+            T/P profile is outside the temperature grid.  "clip_v1" first
+            clips the temperatures of layers deeper than both 10 bar and
+            the quench pressure to the grid (see
+            clip_deep_temperatures_v1); shallower layers are still checked.
+            See the Questions & Answers for the prior implied by rejection.
         '''
+        if deep_temperatures not in DEEP_TEMPERATURE_TREATMENTS:
+            raise ValueError("deep_temperatures must be one of {}".format(
+                DEEP_TEMPERATURE_TREATMENTS))
+        self.deep_temperatures = deep_temperatures
         self.atm = AtmosphereSolver(include_condensation, ref_pressure,
                                     include_opacities, downsample,
                                     stellar_grid, logg_star, feh_star)
@@ -231,6 +268,10 @@ class TransitDepthCalculator:
             The unbinned depths are corrected for stellar spots (multiplied by
             unbinned_correction_factors).
        '''
+        if self.deep_temperatures == "clip_v1" and isinstance(t_p_profile, Profile):
+            # A TwoSectorTerminator reaches this line once per limb.
+            t_p_profile = clip_deep_temperatures_v1(
+                t_p_profile, P_quench, self.atm.min_temperature, self.atm.max_temperature)
         hets = [T_star if T_het is None else T_het, 0 if het_cov_frac is None else het_cov_frac,
                 T_star if T_het2 is None else T_het2, 0 if het2_cov_frac is None else het2_cov_frac]
         if _prepare_only and (full_output or min_cross_sec != 1e-99 or

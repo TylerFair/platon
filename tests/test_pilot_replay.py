@@ -40,7 +40,8 @@ CASES = {
 
 
 class PilotV1Calculator(TransitDepthCalculator):
-    """Archive-only compatibility. Native PLATON rejects the full column."""
+    """Frozen copy of the archive treatment. The deep_temperatures="clip_v1"
+    option must reproduce it. Native PLATON rejects the full column."""
 
     def compute_depths(self, t_p_profile, *args, **kwargs):
         # TwoSectorTerminator recurses into compute_depths once per limb.
@@ -148,9 +149,17 @@ def test_pilot(planet, family):
             assert hot.any() and np.all(limb.profile.pressures[hot] > 1e6)
         legacy = PilotV1Calculator(include_opacities=GASES, **fit._stellar_grid_options())
         legacy.change_wavelength_bins(cfg["bins"])
-        score = retriever._ln_like(best, legacy, *args[1:], eq_gases=_eq_gases(fit))
-        print(planet, "pilot_v1 logL", score, flush=True)
-        clipped = _compare(retriever, (legacy, *args[1:]), rows, planet+" pilot_v1")
+        option = TransitDepthCalculator(include_opacities=GASES, deep_temperatures="clip_v1",
+                                        **fit._stellar_grid_options())
+        option.change_wavelength_bins(cfg["bins"])
+        score = retriever._ln_like(best, option, *args[1:], eq_gases=_eq_gases(fit))
+        print(planet, "clip_v1 logL", score, flush=True)
+        clipped = _compare(retriever, (option, *args[1:]), rows, planet+" clip_v1")
+        reference = np.array([retriever._ln_like(row, legacy, *args[1:], eq_gases=_eq_gases(fit))
+                              for row in rows])
+        np.testing.assert_array_equal(
+            [retriever._ln_like(row, option, *args[1:], eq_gases=_eq_gases(fit))
+             for row in rows], reference)
         assert np.all(clipped[32:64])
         assert not np.any(native & ~clipped)
         for row in rows[clipped & ~native]:
@@ -213,7 +222,8 @@ def test_nautilus_posterior(planet):
         u, archived = posterior["u"][ix], posterior["logl"][ix]
     rows = fit._from_unit_interval_batch(u)
     np.testing.assert_array_equal(rows, [fit._from_unit_interval_array(row) for row in u])
-    calc = PilotV1Calculator(include_opacities=GASES, **fit._stellar_grid_options())
+    calc = TransitDepthCalculator(include_opacities=GASES, deep_temperatures="clip_v1",
+                                  **fit._stellar_grid_options())
     calc.change_wavelength_bins(cfg["bins"])
     args = (calc, None, fit, cfg["obs"]["transit"], cfg["spec"]["transit"]["err"].astype(float),
             None, None)
