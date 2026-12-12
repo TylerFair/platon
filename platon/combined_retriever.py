@@ -527,18 +527,18 @@ class CombinedRetriever:
 
     def _make_result(self, ln_like, fit_info, data, retrieval_type,
                      sampler_result, samples, ln_probs, equal_samples,
-                     num_final_samples):
+                     num_final_samples, rng=None):
         '''Writes the parameter estimates to a file, then packages the
         sampler's output, the best fit (the sample with the highest ln_prob),
         and the spectra of num_final_samples posterior samples into a
         RetrievalResult.  equal_samples, the equally weighted posterior
         samples, are shuffled in place and stored in the RetrievalResult.'''
         best_params_arr = samples[np.argmax(ln_probs)]
-        np.random.shuffle(equal_samples)
+        (np.random if rng is None else rng).shuffle(equal_samples)
 
         sampled_fit_info = fit_info
         if hasattr(fit_info, "full_fit_info"):
-            equal_samples = _nuisance.reconstruct(equal_samples, fit_info, ln_like)
+            equal_samples = _nuisance.reconstruct(equal_samples, fit_info, ln_like, rng=rng)
             best_params_arr = _nuisance.reconstruct(
                 best_params_arr[None, :], fit_info, ln_like, median=True)[0]
             fit_info = fit_info.full_fit_info
@@ -857,6 +857,35 @@ class CombinedRetriever:
         return self._make_result(
             ln_like, fit_info, data, "pymultinest", result,
             result["samples"], result["logp"], equal_samples, num_final_samples)
+
+    def run_sbi(self, transit_bins, transit_depths, transit_errors,
+                eclipse_bins, eclipse_depths, eclipse_errors, fit_info,
+                include_condensation=True, *, marginalize_nuisance=False,
+                zero_opacities=(), transit_throughputs=None, eclipse_throughputs=None,
+                batch_size=None, budget=None, criteria=None, seed=0, regions=None,
+                checkpoint=None, architecture=None, fallback_calls=None,
+                num_final_samples=100):
+        """Train a one-planet flow and check independent fixed-size IS streams.
+
+        See platon.sbi.Budget and Criteria. Failed checks raise DiagnosticsError
+        with is_diagnostics unless fallback_calls funds independent Nautilus.
+        Region functions take a matrix in reduced physical parameter order.
+        """
+        try:
+            from .sbi.driver import run
+            from .sbi import training  # check optional dependencies before constructing calculators
+        except ModuleNotFoundError as exc:
+            if exc.name not in ("equinox", "optax"):
+                raise
+            raise ImportError("Install platon[sbi] to use run_sbi") from exc
+        data = (transit_bins, transit_depths, transit_errors,
+                eclipse_bins, eclipse_depths, eclipse_errors)
+        return run(self, data, fit_info, budget=budget, criteria=criteria, seed=seed,
+                   regions=regions, checkpoint=checkpoint, architecture=architecture,
+                   num_final_samples=num_final_samples, fallback_calls=fallback_calls,
+                   include_condensation=include_condensation, zero_opacities=zero_opacities,
+                   marginalize_nuisance=marginalize_nuisance, batch_size=batch_size,
+                   transit_throughputs=transit_throughputs, eclipse_throughputs=eclipse_throughputs)
 
     def run_nautilus(self, transit_bins, transit_depths, transit_errors,
                      eclipse_bins, eclipse_depths, eclipse_errors,

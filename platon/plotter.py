@@ -175,7 +175,7 @@ class Plotter:
 
         # Results saved by older versions of PLATON, which only stored
         # equally weighted samples for MultiNest
-        if retrieval_result.retrieval_type in ("dynesty", "nautilus"):
+        if retrieval_result.retrieval_type in ("dynesty", "nautilus", "sbi"):
             equal_samples = dynesty.utils.resample_equal(
                 retrieval_result.samples, retrieval_result.weights)
             np.random.shuffle(equal_samples)
@@ -194,7 +194,7 @@ class Plotter:
         assert(isinstance(retrieval_result, RetrievalResult))
         # Nested samplers have weighted samples, which are more precise than
         # equally weighted samples drawn from them
-        if (retrieval_result.retrieval_type in ("dynesty", "nautilus")
+        if (retrieval_result.retrieval_type in ("dynesty", "nautilus", "sbi")
                 and not hasattr(retrieval_result, "sampled_fit_info")):
             samples = retrieval_result.samples
             weights = retrieval_result.weights
@@ -248,7 +248,8 @@ class Plotter:
         # The pointwise LOO scores list the transit points, then the eclipse
         # points
         loos = retrieval_result["loos"]
-        loos = loos[:len(depths)] if kind == "transit" else loos[-len(depths):]
+        if loos is not None:
+            loos = loos[:len(depths)] if kind == "transit" else loos[-len(depths):]
 
         plt.figure(figsize=(16,6))
         plt.fill_between(unbinned_wavelengths,
@@ -260,11 +261,12 @@ class Plotter:
         plt.errorbar(wavelengths, depths,
                      yerr=retrieval_result[kind + "_errors"],
                      fmt='.', color='k', label="Observed", zorder=5)
-        points = plt.scatter(
-            wavelengths, depths, c=loos, cmap="viridis",
-            s=25, edgecolors='k', linewidths=0.5,
-            label="Observed", zorder=6)
-        plt.colorbar(points, label="LOO log predictive density", pad=0.01)
+        if loos is not None:
+            points = plt.scatter(
+                wavelengths, depths, c=loos, cmap="viridis",
+                s=25, edgecolors='k', linewidths=0.5,
+                label="Observed", zorder=6)
+            plt.colorbar(points, label="LOO log predictive density", pad=0.01)
         plt.scatter(wavelengths,
                     retrieval_result["best_fit_{}_depths".format(kind)],
                     color='b', label="Calculated (binned)", zorder=4)

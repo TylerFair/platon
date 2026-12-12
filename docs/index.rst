@@ -25,6 +25,7 @@ in our second PLATON paper.**
    intro
    install
    quickstart
+   sbi
    patchy_clouds
    two_sector_terminators
    mie_scattering

@@ -74,3 +74,20 @@ def test_frozen_density():
     jac = np.exp(-.5*y*y)/np.sqrt(2*np.pi)
     atom = .9*sum(w*(ndtr(-6.1/s)+ndtr(-5.9/s)) for w, s in [(.8, 1.), (.2, 4.)])
     assert (np.exp(p.log_prob(grid))*jac).mean()*12+atom == pytest.approx(1., abs=1e-7)
+
+
+def test_numerical_failure_keeps_all_streams():
+    class Broken(Uniform):
+        calls = 0
+
+        def draw(self, rng, n):
+            self.calls += 1
+            if self.calls == 2:
+                raise FloatingPointError("bad draw")
+            return super().draw(rng, n)
+
+    report = estimate(Toy(), Broken(), seed=7, n=512, replicates=3)
+    assert not report["passed"] and report["pooled"] is None
+    first, bad, last = report["streams"]
+    assert len(first["logw"]) == len(last["logw"]) == 512
+    assert bad["diagnostics"]["error"] == "bad draw"

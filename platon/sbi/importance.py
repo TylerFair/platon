@@ -72,8 +72,17 @@ def estimate(target, proposal, *, seed, n, replicates=2, regions=None, criteria=
     if replicates < 2 or n < 32:
         raise ValueError("Use at least two independent streams of at least 32 draws")
     seeds = np.random.SeedSequence(seed).spawn(replicates)
-    streams = [_stream(target, proposal, int(s.generate_state(1, dtype=np.uint64)[0]),
-                       n, regions or {}, criteria) for s in seeds]
+    streams = []
+    for child in seeds:
+        stream_seed = int(child.generate_state(1, dtype=np.uint64)[0])
+        try:
+            stream = _stream(target, proposal, stream_seed, n, regions or {}, criteria)
+        except FloatingPointError as exc:
+            # Keep the other independent streams even on a numerical failure.
+            stream = dict(diagnostics=dict(seed=stream_seed, n=n, passed=False, error=str(exc)))
+        streams.append(stream)
+    if any("error" in s["diagnostics"] for s in streams):
+        return dict(passed=False, criteria=criteria, streams=streams, comparisons=[], pooled=None)
     pairs = []
     for i, j in combinations(range(replicates), 2):
         a, b = streams[i], streams[j]

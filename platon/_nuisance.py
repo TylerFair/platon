@@ -345,10 +345,11 @@ def _excess_quantiles(group, priors, name, panels, quantiles):
     return prior.low_lim + scale * np.expm1((lo + hi) / 2)
 
 
-def conditional_draws(fit, conditionals, size, median=False):
+def conditional_draws(fit, conditionals, size, median=False, rng=None):
     """Draw excesses first, then offsets given those same excesses."""
+    rng = np.random if rng is None else rng
     def quantiles():
-        return np.full(size, .5) if median else np.random.random(size)
+        return np.full(size, .5) if median else rng.random(size)
 
     result = {}
     for name, (group, panels) in conditionals.items():
@@ -369,26 +370,26 @@ def conditional_draws(fit, conditionals, size, median=False):
                 offset = key
                 _, mean, std = offset_integral(residual, variance, fit.all_params[offset])
             if offset is not None:
-                result[offset] = _draw_offset(fit.all_params[offset], mean, std, quantiles, median)
+                result[offset] = _draw_offset(fit.all_params[offset], mean, std, quantiles, median, rng)
             if basis:
                 # Draw the slope conditional on the same excess and offset.
                 r = residual + result.get(offset, np.zeros(size))[:, None]
                 var = 1/(prior.std**-2 + (basis[0]**2/variance).sum(axis=-1))
                 mu = var*(prior.best_guess/prior.std**2 - (basis[0]*r/variance).sum(axis=-1))
-                result[slope] = mu if median else np.random.normal(mu, np.sqrt(var))
+                result[slope] = mu if median else rng.normal(mu, np.sqrt(var))
     return result
 
 
-def _draw_offset(prior, mean, std, quantiles, median):
+def _draw_offset(prior, mean, std, quantiles, median, rng):
     if isinstance(prior, _GaussianParam):
-        return mean if median else np.random.normal(mean, std)
+        return mean if median else rng.normal(mean, std)
     values = truncnorm.ppf(quantiles(), (prior.low_lim - mean)/std,
                            (prior.high_lim - mean)/std, loc=mean, scale=std)
     return np.clip(values, np.nextafter(prior.low_lim, prior.high_lim),
                    np.nextafter(prior.high_lim, prior.low_lim))
 
 
-def reconstruct(rows, fit, ln_like, median=False):
+def reconstruct(rows, fit, ln_like, median=False, rng=None):
     """Restore full parameter order, sharing forward calls for repeated rows."""
     unique, indices, counts = np.unique(rows, axis=0, return_inverse=True, return_counts=True)
     order = np.argsort(indices.ravel())
@@ -402,7 +403,7 @@ def reconstruct(rows, fit, ln_like, median=False):
         for chunk in range(0, count, 64):
             size = min(64, count - chunk)
             values = dict(zip(fit.fit_param_names, row))
-            values.update(conditional_draws(fit, groups, size, median))
+            values.update(conditional_draws(fit, groups, size, median, rng=rng))
             for j, name in enumerate(fit.full_fit_info.fit_param_names):
                 result[order[start:start+size], j] = values[name]
             start += size
