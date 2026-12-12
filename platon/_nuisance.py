@@ -96,7 +96,8 @@ def group_rows(blocks, params, offsets, excesses=()):
         variance = np.asarray(variance, float)
         labels = []
         for field, names in (("error_excesses", excesses), ("offsets", offsets)):
-            default = "error_excess" if field == "error_excesses" and "error_excess" in names else None
+            global_noise = kind != "time_shift" and "error_excess" in names
+            default = "error_excess" if field == "error_excesses" and global_noise else None
             keys = np.full(len(residual), default, dtype=object)
             for name, (start, end) in (params.get(kind + "_" + field) or {}).items():
                 if name in names:

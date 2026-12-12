@@ -227,3 +227,24 @@ equilibrium abundances are evaluated on each T/P profile.  Each sector is
 homogeneous, so the existing ``cloud_fraction`` option must remain one.  This
 model is a compact description of an asymmetric terminator, not a circulation
 or horizontally coupled atmosphere model.
+
+Fitting a timing spectrum
+=========================
+
+Supply ``time_shifts``, ``time_shift_errors`` and ``time_shift_coefficients``
+to ``get_default_fit_info``, in the same order as the transit bins. Times
+and errors are in seconds. Each coefficient is the response in seconds
+per unit difference in radius ratio, calibrated for the light-curve fit
+that measured that bin. A positive time shift means a later transit.
+The two sectors must have equal fixed areas. With timing data, sector 1
+is the leading limb and sector 2 trails. Their identities are retained
+in posterior summaries even if their temperatures cross.
+
+The predicted shift is the coefficient times the trailing minus leading
+radius ratio. The radii are square roots of geometric depths. Unocculted
+spots and faculae multiply observed depths by the ratio of photospheric
+to mixed stellar flux integrated over the bin. PLATON divides this factor
+out of each limb before computing its timing signal. Instrument offsets
+do not enter the radii. PLATON assumes independent Gaussian depth and
+timing errors. This is an approximation when both were estimated from
+the same light curve. Check their covariance before using this likelihood.

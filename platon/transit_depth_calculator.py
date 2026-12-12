@@ -74,7 +74,8 @@ class TransitDepthCalculator:
                        part_size=1e-6, part_size_std=0.5, P_quench=1e-99,
                        full_output=False, min_abundance=1e-99,
                        min_cross_sec=1e-99, stellar_blackbody=False,
-                       zero_opacities=[], T_het2=None, het2_cov_frac=None):
+                       zero_opacities=[], T_het2=None, het2_cov_frac=None,
+                       return_limb_depths=False):
         '''
         Computes transit depths at a range of wavelengths.  To choose bins,
         call change_wavelength_bins().
@@ -211,8 +212,10 @@ class TransitDepthCalculator:
             calculated by the method.  These are: absorption_coeff_atm, tau_los,
             contrib, unbinned_stellar_spectrum, binned_stellar_spectrum, radii, P_profile, T_profile, mu_profile,
             atm_abundances, unbinned_depths, unbinned_wavelengths,
-            unbinned_correction_factors.  unbinned_depths are already
-            corrected for stellar spots (multiplied by
+            unbinned_correction_factors.
+            With return_limb_depths=True a two-sector calculation also
+            returns cold_depths and hot_depths without requiring full_output.
+            The unbinned depths are corrected for stellar spots (multiplied by
             unbinned_correction_factors).
        '''
         hets = [T_star if T_het is None else T_het, 0 if het_cov_frac is None else het_cov_frac,
@@ -229,6 +232,9 @@ class TransitDepthCalculator:
                 visit = np.all(rows == row, axis=1)
                 depths[visit] = visit_depths[visit]
                 info = visit_info if i == 0 else info
+                if return_limb_depths:
+                    for key in ("cold_depths", "hot_depths"):
+                        info[key][visit] = visit_info[key][visit]
             return wavelengths, depths, info
 
         if isinstance(t_p_profile, TwoSectorTerminator):
@@ -264,7 +270,7 @@ class TransitDepthCalculator:
                     **common)
 
             fraction = t_p_profile.cold_fraction
-            if not full_output and fraction in (0, 1):
+            if not full_output and not return_limb_depths and fraction in (0, 1):
                 return run_sector(
                     t_p_profile.cold if fraction == 1 else t_p_profile.hot)
 
@@ -272,8 +278,9 @@ class TransitDepthCalculator:
                 t_p_profile.cold)
             _, hot_depths, hot_info = run_sector(t_p_profile.hot)
             depths = fraction * cold_depths + (1 - fraction) * hot_depths
+            limbs = {"cold_depths": cold_depths, "hot_depths": hot_depths}
             if not full_output:
-                return cold_wavelengths, depths, None
+                return cold_wavelengths, depths, limbs if return_limb_depths else None
 
             info = {
                 name: cold_info[name]
@@ -285,6 +292,8 @@ class TransitDepthCalculator:
             info["unbinned_depths"] = \
                 fraction * cold_info["unbinned_depths"] + \
                 (1 - fraction) * hot_info["unbinned_depths"]
+            if return_limb_depths:
+                info.update(limbs)
             info["cold_fraction"] = fraction
             info["sectors"] = {"cold": cold_info, "hot": hot_info}
             return cold_wavelengths, depths, info

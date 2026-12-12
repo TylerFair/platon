@@ -42,6 +42,7 @@ class TwoSectorTerminator:
     cold: TerminatorSector
     hot: TerminatorSector
     cold_fraction: float = 0.5
+    cold_leads: bool = True
 
     def __post_init__(self):
         if not isinstance(self.cold, TerminatorSector) or \
@@ -74,12 +75,13 @@ class TwoSectorTerminator:
 
     def retrieval_defaults(self):
         """Return the named values used to reconstruct this terminator, with
-        the cold sector as sector1 and the hot one as sector2."""
+        the leading sector as sector1 and trailing sector as sector2."""
         values = {
             "transit_terminator": self,
-            "sector1.fraction": self.cold_fraction,
+            "sector1.fraction": self.cold_fraction if self.cold_leads else 1 - self.cold_fraction,
         }
-        for label, sector in (("sector1", self.cold), ("sector2", self.hot)):
+        sectors = (self.cold, self.hot) if self.cold_leads else (self.hot, self.cold)
+        for label, sector in zip(("sector1", "sector2"), sectors):
             values[f"{label}.log_cloudtop_P"] = np.log10(
                 sector.cloudtop_pressure)
             values[f"{label}.log_scatt_factor"] = np.log10(
@@ -134,7 +136,7 @@ class TwoSectorTerminator:
         first, second = self.sectors_from_params(params)
         fraction = params["sector1.fraction"]
         if sector_temperature(first.profile) > sector_temperature(second.profile):
-            return TwoSectorTerminator(second, first, 1 - fraction)
+            return TwoSectorTerminator(second, first, 1 - fraction, cold_leads=False)
         return TwoSectorTerminator(first, second, fraction)
 
 
@@ -144,6 +146,9 @@ def label_by_temperature(fit_info, samples):
     cold_fraction).  Returns (names, samples).  A parameter fitted for only
     one sector keeps its sector name."""
     names = list(fit_info.fit_param_names)
+    timing = fit_info.all_params.get("time_shifts")
+    if timing is not None and timing.best_guess is not None:
+        return names, samples  # sector1 leads, regardless of its temperature
     param = fit_info.all_params.get("transit_terminator")
     if param is None or param.best_guess is None:
         return names, samples

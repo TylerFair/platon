@@ -203,6 +203,18 @@ class CombinedRetriever:
         return hets
 
     @staticmethod
+    def _het_factors(atm, T_star, hets):
+        """Per-bin eps = S_phot / S_mix (AtmosphereSolver.binned_het_factors) of
+        _visit_hets' heterogeneities, or None without any (or without T_star)."""
+        pairs = [(T_star if hets[T] is None else hets[T], hets[f])
+                 for T, f in (("T_het", "het_cov_frac"), ("T_het2", "het2_cov_frac"))
+                 if hets[f] is not None and np.any(np.asarray(hets[f]) != 0)]
+        if T_star is None or not pairs:
+            return None
+        temps = atm.raw["stellar_temps"]   # prepare_forward_inputs' stellar_in_grid
+        return atm.binned_het_factors(T_star, pairs, temps[0] <= np.float32(T_star) <= temps[-1])
+
+    @staticmethod
     def convert_clr_to_vmr(clrs):
         clr_bkg = -np.sum(clrs)
         clrs_with_bkg = np.append(clrs, clr_bkg)
@@ -242,6 +254,15 @@ class CombinedRetriever:
         CO_ratio = params_dict["CO_ratio"]
         cloud_fraction = params_dict.get("cloud_fraction", 1)
         transit_terminator = params_dict.get("transit_terminator")
+
+        timing = params_dict.get("time_shifts") is not None
+        if timing:
+            if (measured_transit_depths is None or
+                    len(measured_transit_depths) != len(params_dict["time_shifts"])):
+                raise ValueError("Provide one time shift per transit bin")
+            if ("sector1.fraction" in fit_info.fit_param_names or
+                    params_dict["sector1.fraction"] != .5):
+                raise ValueError("time_shifts require a fixed sector1.fraction of 0.5")
 
         if not 0 <= cloud_fraction <= 1:
             return -np.inf
@@ -306,13 +327,25 @@ class CombinedRetriever:
                         params_dict)
                 self._check_profile(transit_profile)
 
+                hets = self._visit_hets(params_dict, len(measured_transit_depths))
                 _, transit_depths, transit_info = transit_calc.compute_depths(
-                    transit_profile, cloud_fraction=cloud_fraction,
-                    **self._visit_hets(params_dict, len(measured_transit_depths)),
-                    **depth_kwargs)
+                    transit_profile, cloud_fraction=cloud_fraction, **hets,
+                    **({"return_limb_depths": True} if timing else {}), **depth_kwargs)
                 blocks["transit"] = _nuisance.residual_block(
                     "transit", transit_depths, measured_transit_depths,
                     measured_transit_errors, params_dict)
+                if timing:
+                    leading, trailing = transit_info["cold_depths"], transit_info["hot_depths"]
+                    if not transit_profile.cold_leads:
+                        leading, trailing = trailing, leading
+                    eps = self._het_factors(transit_calc.atm, params_dict["T_star"], hets)
+                    if eps is not None:
+                        leading, trailing = leading / eps, trailing / eps
+                    shifts = params_dict["time_shift_coefficients"] * (
+                        np.sqrt(trailing) - np.sqrt(leading))
+                    blocks["time_shift"] = (shifts - params_dict["time_shifts"],
+                                            params_dict["time_shift_errors"]**2)
+                    transit_info["time_shifts"] = shifts
 
             if measured_eclipse_depths is not None:
                 if params_dict["profile_type"] == "isothermal" and params_dict["T"] is None:
@@ -844,6 +877,8 @@ class CombinedRetriever:
                              stellar_grid=None, logg_star=4.5, feh_star=0.,
                              transit_visits=None,
                              transit_error_excesses=None, eclipse_error_excesses=None,
+                             time_shifts=None, time_shift_errors=None,
+                             time_shift_coefficients=None,
                              **profile_kwargs):
         '''Get a :class:`.FitInfo` object filled with best guess values.  A few
         parameters are required, but others can be set to default values if you
@@ -884,6 +919,11 @@ class CombinedRetriever:
             excluding end. Each excess adds in quadrature to the measurement
             errors and global error_excess. Use the same name for a shared
             excess across transit and eclipse. Each defaults to zero.
+        time_shifts, time_shift_errors, time_shift_coefficients : arrays, optional
+            One measured shift (seconds), standard error (seconds) and
+            calibrated response (seconds per unit radius ratio difference)
+            per transit bin. Sector 1 leads. Depth and time errors are
+            assumed independent, an approximation for joint light-curve fits.
         transit_offsets : dict, optional
             Per-instrument offsets for transit data, as a dict mapping each
             offset parameter name to the (start, end) indices of the data it
@@ -949,6 +989,22 @@ class CombinedRetriever:
             raise ValueError(
                 "log_CH4_mult has been removed; use log_CH4 to set the CH4 "
                 "abundance instead")
+        if time_shifts is not None:
+            if not isinstance(transit_terminator, TwoSectorTerminator):
+                raise ValueError("time_shifts require a two-sector terminator")
+            if transit_terminator.cold_fraction != .5:
+                raise ValueError("time_shifts require equal limb fractions")
+            time_shifts = np.asarray(time_shifts, float)
+            time_shift_errors = np.asarray(time_shift_errors, float)
+            time_shift_coefficients = np.asarray(time_shift_coefficients, float)
+            if (time_shifts.ndim != 1 or not time_shifts.size or
+                    any(x.shape != time_shifts.shape or not np.isfinite(x).all()
+                        for x in (time_shifts, time_shift_errors, time_shift_coefficients))
+                    or np.any(time_shift_errors <= 0)):
+                raise ValueError("Provide finite shifts, positive errors and calibrated "
+                                 "time_shift_coefficients of equal length")
+        elif time_shift_errors is not None or time_shift_coefficients is not None:
+            raise ValueError("Timing errors and coefficients require time_shifts")
         all_variables = locals().copy()
         del all_variables["profile_kwargs"]
         all_variables.update(profile_kwargs)
