@@ -1,5 +1,6 @@
 import copy
 import multiprocessing
+from functools import partial
 
 import numpy as np
 import scipy.special
@@ -221,7 +222,7 @@ class CombinedRetriever:
                  measured_transit_errors, measured_eclipse_depths,
                  measured_eclipse_errors, ret_best_fit=False,
                  lnlike_per_point=False,
-                 zero_opacities=[], eq_gases=()):
+                 zero_opacities=[], eq_gases=(), return_conditionals=False):
         '''Returns -inf if params are invalid.  Otherwise, returns the total
         log likelihood; or the log likelihood of every data point if
         lnlike_per_point; or (transit depths, transit info dict, eclipse
@@ -231,6 +232,12 @@ class CombinedRetriever:
             return -np.inf
 
         params_dict = fit_info._interpret_param_array(params)
+        marginal = hasattr(fit_info, "marginal_offsets")
+        if marginal:
+            if ret_best_fit or lnlike_per_point:
+                raise ValueError("Marginal likelihoods require joint evaluation")
+            for name in fit_info.marginal_offsets | fit_info.marginal_excesses:
+                params_dict[name] = 0.
         logZ = params_dict["logZ"]
         CO_ratio = params_dict["CO_ratio"]
         cloud_fraction = params_dict.get("cloud_fraction", 1)
@@ -325,9 +332,18 @@ class CombinedRetriever:
         except AtmosphereError:
             return -np.inf
 
-        ln_likelihood = np.concatenate([
-            _nuisance.pointwise(*block) for block in blocks.values()
-        ]) if blocks else np.array([])
+        if marginal:
+            if any(not np.all(np.isfinite(r)) for r, _ in blocks.values()):
+                return -np.inf
+            value, groups = _nuisance.marginal_loglike(blocks, params_dict, fit_info)
+            if not np.isfinite(value):
+                return -np.inf
+            self.last_params, self.last_ln_like = params, value
+            return groups if return_conditionals else value
+
+        # Preserve the upstream float64 accumulator even for float32 inputs.
+        ln_likelihood = np.concatenate([np.array([])] + [
+            _nuisance.pointwise(*block) for block in blocks.values()])
         if not ret_best_fit and np.any(np.isnan(ln_likelihood)):
             # A numerical failure in the forward model must not reach the
             # sampler: nautilus trains its networks on log likelihoods and
@@ -381,7 +397,16 @@ class CombinedRetriever:
             eclipse_bins, eclipse_depths, eclipse_errors = data
         transit_calc = None
         eclipse_calc = None
-        eq_gases = _eq_gases(fit_info)
+        full = getattr(fit_info, "full_fit_info", fit_info)
+        if full is not fit_info:
+            if not fit_info.fit_param_names:
+                raise ValueError("Sampling requires at least one non-marginal parameter")
+            for kind, depths in (("transit", transit_depths), ("eclipse", eclipse_depths)):
+                for field in ("offsets", "error_excesses"):
+                    ranges = full._get(kind + "_" + field) or {}
+                    if ranges and depths is None:
+                        raise ValueError(f"Missing {kind} data for {field}")
+        eq_gases = _eq_gases(full)
         include_opacities = _include_opacities(fit_info, eq_gases)
         if transit_bins is not None:
             transit_calc = TransitDepthCalculator(
@@ -398,7 +423,7 @@ class CombinedRetriever:
             eclipse_calc.change_wavelength_bins(eclipse_bins,
                                                 eclipse_throughputs)
 
-        def ln_like(params, **kwargs):
+        def ln_like(params, fit_info=fit_info, **kwargs):
             return self._ln_like(
                 params, transit_calc, eclipse_calc, fit_info,
                 transit_depths, transit_errors, eclipse_depths, eclipse_errors,
@@ -431,6 +456,14 @@ class CombinedRetriever:
         best_params_arr = samples[np.argmax(ln_probs)]
         np.random.shuffle(equal_samples)
 
+        sampled_fit_info = fit_info
+        if hasattr(fit_info, "full_fit_info"):
+            equal_samples = _nuisance.reconstruct(equal_samples, fit_info, ln_like)
+            best_params_arr = _nuisance.reconstruct(
+                best_params_arr[None, :], fit_info, ln_like, median=True)[0]
+            fit_info = fit_info.full_fit_info
+            ln_like = partial(ln_like, fit_info=fit_info)
+
         # Two-sector parameters are reported as cold/hot by temperature
         labels, labelled = label_by_temperature(
             fit_info, np.vstack([equal_samples, best_params_arr]))
@@ -450,6 +483,9 @@ class CombinedRetriever:
             best_fit_eclipse_depths, best_fit_eclipse_info,
             fit_info, divisors, new_labels)
         retrieval_result.equal_samples = equal_samples
+        if sampled_fit_info is not fit_info:
+            retrieval_result.sampled_fit_info = sampled_fit_info
+            retrieval_result.best_fit_nuisance = "conditional medians"
         self._add_random_samples(
             retrieval_result, ln_like, equal_samples[:num_final_samples])
         return retrieval_result
@@ -494,6 +530,12 @@ class CombinedRetriever:
                     TP_info["full_TP_profile"])
             retrieval_result.pointwise_lnlikes.append(pointwise_lnlike)
 
+        if hasattr(retrieval_result, "sampled_fit_info"):
+            # A shared integrated nuisance couples the points. Conditional
+            # scores of reconstructed draws are not marginal pointwise scores.
+            retrieval_result.pointwise_lnlikes = None
+            retrieval_result.loo_total = retrieval_result.loos = retrieval_result.loo_ks = None
+            return
         retrieval_result.loo_total, retrieval_result.loos, \
             retrieval_result.loo_ks = psisloo(
                 np.array(retrieval_result.pointwise_lnlikes))
@@ -503,7 +545,8 @@ class CombinedRetriever:
                   fit_info, nwalkers=50,
                   nsteps=1000, include_condensation=True,
                   num_final_samples=100, zero_opacities=[],
-                  transit_throughputs=None, eclipse_throughputs=None):
+                  transit_throughputs=None, eclipse_throughputs=None,
+                  marginalize_nuisance=False):
         '''Runs affine-invariant MCMC to retrieve atmospheric parameters.
 
         Parameters
@@ -548,6 +591,8 @@ class CombinedRetriever:
         '''
         data = (transit_bins, transit_depths, transit_errors,
                 eclipse_bins, eclipse_depths, eclipse_errors)
+        if marginalize_nuisance:
+            fit_info = _nuisance.reduce_fit_info(fit_info)
         ln_like = self._make_ln_like(
             data, fit_info, include_condensation, zero_opacities,
             transit_throughputs, eclipse_throughputs)
@@ -607,7 +652,7 @@ class CombinedRetriever:
                       maxiter=None, maxcall=None, nlive=250,
                       num_final_samples=100, zero_opacities=[],
                       transit_throughputs=None, eclipse_throughputs=None,
-                      **dynesty_kwargs):
+                      marginalize_nuisance=False, **dynesty_kwargs):
         '''Runs nested sampling to retrieve atmospheric parameters.
 
         Parameters
@@ -651,6 +696,8 @@ class CombinedRetriever:
         '''
         data = (transit_bins, transit_depths, transit_errors,
                 eclipse_bins, eclipse_depths, eclipse_errors)
+        if marginalize_nuisance:
+            fit_info = _nuisance.reduce_fit_info(fit_info)
         ln_like = self._make_ln_like(
             data, fit_info, include_condensation, zero_opacities,
             transit_throughputs, eclipse_throughputs)
@@ -677,7 +724,8 @@ class CombinedRetriever:
                       maxiter=None, maxcall=None, nlive=250,
                       num_final_samples=100, zero_opacities=[],
                       multinest_kwargs={},
-                      transit_throughputs=None, eclipse_throughputs=None):
+                      transit_throughputs=None, eclipse_throughputs=None,
+                      marginalize_nuisance=False):
         """multinest_kwargs are forwarded to pymultinest.solve/run (e.g.
         sampling_efficiency, const_efficiency_mode, evidence_tolerance,
         multimodal, outputfiles_basename). maxiter sets MultiNest's max_iter
@@ -696,6 +744,8 @@ class CombinedRetriever:
 
         data = (transit_bins, transit_depths, transit_errors,
                 eclipse_bins, eclipse_depths, eclipse_errors)
+        if marginalize_nuisance:
+            fit_info = _nuisance.reduce_fit_info(fit_info)
         ln_like = self._make_ln_like(
             data, fit_info, include_condensation, zero_opacities,
             transit_throughputs, eclipse_throughputs)
@@ -733,11 +783,14 @@ class CombinedRetriever:
                      discard_exploration=True, verbose=True,
                      num_final_samples=100, zero_opacities=(),
                      transit_throughputs=None, eclipse_throughputs=None,
-                     n_train_workers=16, **nautilus_kwargs):
+                     n_train_workers=16, marginalize_nuisance=False,
+                     **nautilus_kwargs):
         """Run nested sampling with Nautilus, a neural network based method."""
         from nautilus import Sampler
         data = (transit_bins, transit_depths, transit_errors,
                 eclipse_bins, eclipse_depths, eclipse_errors)
+        if marginalize_nuisance:
+            fit_info = _nuisance.reduce_fit_info(fit_info)
         ln_like = self._make_ln_like(
             data, fit_info, include_condensation, zero_opacities,
             transit_throughputs, eclipse_throughputs)

@@ -46,3 +46,24 @@ def test_scalar_reference():
 
     invalid = retriever.get_default_fit_info(R_sun, -M_jup, R_jup, T=1200.)
     assert retriever._ln_like([], calc, None, invalid, data, errors, None, None) == -np.inf
+
+
+def test_integrated_offset_on_real_spectrum():
+    from platon import _nuisance
+    from scipy.stats import multivariate_normal
+
+    calc = TransitDepthCalculator(include_opacities=["H2O"], downsample=100)
+    calc.change_wavelength_bins(np.array([[1.1, 1.3], [1.3, 1.6]]) * 1e-6)
+    retriever = CombinedRetriever()
+    fit = retriever.get_default_fit_info(
+        R_sun, M_jup, R_jup, T=1200., transit_offsets={"a": (0, 2)})
+    fit.add_uniform_fit_param("T", 900., 1500.)
+    fit.add_gaussian_fit_param("a", 2e-4)
+    data = np.array([.010, .011])
+    errors = np.array([1e-4, 2e-4])
+    reduced = _nuisance.reduce_fit_info(fit)
+    for t in (1050., 1200., 1400.):
+        model = calc.compute_depths(Profile.isothermal(t), R_sun, M_jup, R_jup)[1]
+        expected = multivariate_normal.logpdf(data, mean=model, cov=np.diag(errors**2)+4e-8)
+        actual = retriever._ln_like([t], calc, None, reduced, data, errors, None, None)
+        np.testing.assert_allclose(actual, expected, atol=1e-9, rtol=1e-9)

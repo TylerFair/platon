@@ -70,3 +70,36 @@ setting the hyperparameters accordingly.  We recommend sticking with nautilus be
 and sample efficient than multinest and dynesty, especially at higher dimensions.
 
 After a retrieval, PLATON automatically computes the Pareto importance sampling leave-one-out cross-validation score (PSIS-LOO), first used in an exoplanet context by `Welbanks et al 2023 <https://ui.adsabs.harvard.edu/abs/2023AJ....165..112W/abstract>`_.  The values are stored in the retrieval pickle file as "loos" (also see "loo_total" and "loo_ks").  
+
+Marginalizing depth offsets and extra noise
+-------------------------------------------
+
+When constructing the fit, pass e.g. ``transit_offsets={"level": (10, 20)}``
+and ``transit_error_excesses={"extra": (10, 20)}`` to
+``get_default_fit_info``. The ranges select indices 10 through 19. Use the
+same parameter name across transit and eclipse only for a shared parameter.
+Choose the prior widths in depth units, for example
+
+.. code-block:: python
+
+    fit_info.add_gaussian_fit_param("level", 100e-6)
+    fit_info.add_uniform_fit_param("extra", 0, 200e-6)
+
+Pass ``marginalize_nuisance=True`` to ``run_nautilus``, ``run_dynesty``,
+``run_multinest`` or ``run_emcee`` to integrate these parameters over their
+priors. The default is False. Keep at least one sampled parameter.
+The variance is the sum of the measurement variance and the squares of
+the global and applicable local excesses. PLATON integrates Gaussian and
+bounded uniform offsets analytically, and nonnegative bounded uniform
+excesses by quadrature. If global and local excesses are both eligible,
+the global one stays sampled. Offsets spanning different integrated noise
+groups also stay sampled. Ordered parameters and other priors stay sampled.
+
+When integration is active, ``result.sampled_fit_info`` describes raw sampler
+coordinates and scores. Use ``result.equal_samples`` with ``result.fit_info``
+for the full posterior. PLATON draws excesses conditionally on each unique
+atmospheric sample, then offsets given those excesses. Reconstruction costs
+another forward evaluation per distinct row. The best fit uses the highest
+sampled marginal log posterior and successive conditional medians for the
+integrated parameters. Pointwise scores and leave-one-out diagnostics are
+unavailable because integrated parameters couple measurements.

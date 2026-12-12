@@ -3,6 +3,7 @@ import copy
 
 import numpy as np
 from scipy.special import log_ndtr, logsumexp
+from scipy.stats import truncnorm
 
 from ._params import _GaussianParam, _UniformParam
 
@@ -29,7 +30,7 @@ def register_ranges(params):
 
 def residual_block(kind, model, data, errors, params):
     """Apply offsets to model in place and return residuals and variances."""
-    variance = np.asarray(errors, float)**2 + params["error_excess"]**2
+    variance = np.asarray(errors)**2 + params["error_excess"]**2
     for field in ("offsets", "error_excesses"):
         for name, (start, end) in (params.get(kind + "_" + field) or {}).items():
             if end > len(data):
@@ -91,6 +92,8 @@ def group_rows(blocks, params, offsets, excesses=()):
     groups = {}
     owners = {}
     for kind, (residual, variance) in blocks.items():
+        residual = np.asarray(residual, float)
+        variance = np.asarray(variance, float)
         labels = []
         for field, names in (("error_excesses", excesses), ("offsets", offsets)):
             default = "error_excess" if field == "error_excesses" and "error_excess" in names else None
@@ -163,9 +166,10 @@ def reduce_fit_info(fit):
     for name in (offsets | excesses) & eligible:
         prior = fit.all_params[name]
         if isinstance(prior, _UniformParam):
-            if not np.isfinite(prior.high_lim - prior.low_lim) or prior.high_lim <= prior.low_lim:
+            if not prior.low_lim < prior.high_lim:
                 raise ValueError(f"Invalid bounds for {name}")
-            if name in excesses and prior.low_lim < 0:
+            if (not np.isfinite(prior.high_lim - prior.low_lim)
+                    or (name in excesses and prior.low_lim < 0)):
                 eligible.remove(name)
         elif isinstance(prior, _GaussianParam) and name in offsets:
             if not np.isfinite(prior.std) or prior.std <= 0:
@@ -180,6 +184,7 @@ def reduce_fit_info(fit):
     if not offsets and not excesses:
         return fit
     reduced = copy.deepcopy(fit)
+    reduced.full_fit_info = fit
     reduced.marginal_offsets = offsets
     reduced.marginal_excesses = excesses
     reduced.fit_param_names = [n for n in fit.fit_param_names if n not in offsets | excesses]
@@ -245,3 +250,74 @@ def marginal_loglike(blocks, params, fit):
         total += value
         conditionals[name] = group, panels
     return total, conditionals
+
+
+def _excess_quantiles(group, priors, name, panels, quantiles):
+    """Invert the continuous conditional CDF within each selected panel."""
+    scale, left, right, logs = panels
+    prior = priors[name]
+    order = np.argsort(left)
+    cdf = np.cumsum(np.exp(logs[order] - logsumexp(logs)))
+    cdf /= cdf[-1]
+    index = np.searchsorted(cdf, quantiles, side="right")
+    before = np.r_[0., cdf[:-1]][index]
+    fractions = (quantiles - before) / (cdf[index] - before)
+    selected = order[index]
+    start, end = left[selected], right[selected]
+    # Use the same quadrature rule for the partial panel as for its mass.
+    lo, hi = start.copy(), end.copy()
+    log_fraction = np.log(np.maximum(fractions, np.finfo(float).tiny))
+    for _ in range(32):
+        mid = (lo + hi) / 2
+        partial = _panel_logs(group, priors, prior.low_lim, scale, start, mid)
+        below = partial < logs[selected] + log_fraction
+        lo, hi = np.where(below, mid, lo), np.where(below, hi, mid)
+    return prior.low_lim + scale * np.expm1((lo + hi) / 2)
+
+
+def conditional_draws(fit, conditionals, size, median=False):
+    """Draw excesses first, then offsets given those same excesses."""
+    def quantiles():
+        return np.full(size, .5) if median else np.random.random(size)
+
+    result = {}
+    for name, (group, panels) in conditionals.items():
+        excess = np.zeros(size)
+        if name is not None:
+            excess = _excess_quantiles(group, fit.all_params, name, panels, quantiles())
+            result[name] = excess
+        for offset, (residual, variance) in group.items():
+            if offset is None:
+                continue
+            prior = fit.all_params[offset]
+            _, mean, std = offset_integral(residual, variance + excess[:, None]**2, prior)
+            if isinstance(prior, _GaussianParam):
+                values = mean if median else np.random.normal(mean, std)
+            else:
+                values = truncnorm.ppf(quantiles(), (prior.low_lim - mean)/std,
+                                       (prior.high_lim - mean)/std, loc=mean, scale=std)
+                values = np.clip(values, np.nextafter(prior.low_lim, prior.high_lim),
+                                 np.nextafter(prior.high_lim, prior.low_lim))
+            result[offset] = values
+    return result
+
+
+def reconstruct(rows, fit, ln_like, median=False):
+    """Restore full parameter order, sharing forward calls for repeated rows."""
+    unique, indices, counts = np.unique(rows, axis=0, return_inverse=True, return_counts=True)
+    order = np.argsort(indices.ravel())
+    result = np.empty((len(rows), len(fit.full_fit_info.fit_param_names)))
+    start = 0
+    for row, count in zip(unique, counts):
+        groups = ln_like(row, return_conditionals=True)
+        if not isinstance(groups, dict):
+            raise ValueError("Cannot reconstruct nuisance parameters at an invalid sample")
+        # Bound temporary arrays even for a dominant repeated sample.
+        for chunk in range(0, count, 64):
+            size = min(64, count - chunk)
+            values = dict(zip(fit.fit_param_names, row))
+            values.update(conditional_draws(fit, groups, size, median))
+            for j, name in enumerate(fit.full_fit_info.fit_param_names):
+                result[order[start:start+size], j] = values[name]
+            start += size
+    return result

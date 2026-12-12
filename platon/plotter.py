@@ -194,7 +194,8 @@ class Plotter:
         assert(isinstance(retrieval_result, RetrievalResult))
         # Nested samplers have weighted samples, which are more precise than
         # equally weighted samples drawn from them
-        if retrieval_result.retrieval_type in ("dynesty", "nautilus"):
+        if (retrieval_result.retrieval_type in ("dynesty", "nautilus")
+                and not hasattr(retrieval_result, "sampled_fit_info")):
             samples = retrieval_result.samples
             weights = retrieval_result.weights
         else:
