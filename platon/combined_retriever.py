@@ -10,7 +10,7 @@ import dynesty.utils
 
 from . import _nuisance
 from .psis import psisloo
-from .transit_depth_calculator import TransitDepthCalculator
+from .transit_depth_calculator import TransitDepthCalculator, combine_limbs
 from .eclipse_depth_calculator import EclipseDepthCalculator
 from ._atmosphere_solver import DEFAULT_OPACITIES, get_species_names
 from .fit_info import FitInfo
@@ -234,7 +234,8 @@ class CombinedRetriever:
                  measured_transit_errors, measured_eclipse_depths,
                  measured_eclipse_errors, ret_best_fit=False,
                  lnlike_per_point=False,
-                 zero_opacities=[], eq_gases=(), return_conditionals=False):
+                 zero_opacities=[], eq_gases=(), return_conditionals=False,
+                 _prepare_only=False):
         '''Returns -inf if params are invalid.  Otherwise, returns the total
         log likelihood; or the log likelihood of every data point if
         lnlike_per_point; or (transit depths, transit info dict, eclipse
@@ -330,25 +331,43 @@ class CombinedRetriever:
                 self._check_profile(transit_profile)
 
                 hets = self._visit_hets(params_dict, len(measured_transit_depths))
-                _, transit_depths, transit_info = transit_calc.compute_depths(
-                    transit_profile, cloud_fraction=cloud_fraction, **hets,
-                    **({"return_limb_depths": True} if timing else {}), **depth_kwargs)
-                blocks["transit"] = _nuisance.residual_block(
-                    "transit", transit_depths, measured_transit_depths,
-                    measured_transit_errors, params_dict)
+                def add_transit(transit_depths, transit_info):
+                    blocks["transit"] = _nuisance.residual_block(
+                        "transit", transit_depths, measured_transit_depths,
+                        measured_transit_errors, params_dict)
+                    if timing:
+                        leading, trailing = transit_info["cold_depths"], transit_info["hot_depths"]
+                        if not transit_profile.cold_leads:
+                            leading, trailing = trailing, leading
+                        eps = self._het_factors(transit_calc.atm, params_dict["T_star"], hets)
+                        if eps is not None:
+                            leading, trailing = leading / eps, trailing / eps
+                        shifts = params_dict["time_shift_coefficients"] * (
+                            np.sqrt(trailing) - np.sqrt(leading))
+                        blocks["time_shift"] = _nuisance.residual_block(
+                            "time_shift", shifts, params_dict["time_shifts"],
+                            params_dict["time_shift_errors"], params_dict)
+                        transit_info["time_shifts"] = shifts
+
+                options = dict(depth_kwargs, cloud_fraction=cloud_fraction, **hets)
                 if timing:
-                    leading, trailing = transit_info["cold_depths"], transit_info["hot_depths"]
-                    if not transit_profile.cold_leads:
-                        leading, trailing = trailing, leading
-                    eps = self._het_factors(transit_calc.atm, params_dict["T_star"], hets)
-                    if eps is not None:
-                        leading, trailing = leading / eps, trailing / eps
-                    shifts = params_dict["time_shift_coefficients"] * (
-                        np.sqrt(trailing) - np.sqrt(leading))
-                    blocks["time_shift"] = _nuisance.residual_block(
-                        "time_shift", shifts, params_dict["time_shifts"],
-                        params_dict["time_shift_errors"], params_dict)
-                    transit_info["time_shifts"] = shifts
+                    options["return_limb_depths"] = True
+                if _prepare_only:
+                    lanes = transit_calc.compute_depths(transit_profile, _prepare_only=True,
+                                                        **options)
+
+                    def finish(depths):
+                        if len(depths) == 1:
+                            add_transit(depths[0], None)
+                        else:
+                            add_transit(*combine_limbs(*depths, transit_profile.cold_fraction))
+                        return self._score_blocks(params, params_dict, fit_info, blocks)
+
+                    return lanes, finish
+
+                _, transit_depths, transit_info = transit_calc.compute_depths(
+                    transit_profile, **options)
+                add_transit(transit_depths, transit_info)
 
             if measured_eclipse_depths is not None:
                 if params_dict["profile_type"] == "isothermal" and params_dict["T"] is None:
@@ -368,7 +387,25 @@ class CombinedRetriever:
         except AtmosphereError:
             return -np.inf
 
-        if marginal:
+        ln_likelihood = self._score_blocks(params, params_dict, fit_info, blocks,
+                                           ret_best_fit, lnlike_per_point, return_conditionals)
+        if ret_best_fit:
+            # Attach the full (untruncated) T/P profiles so that downstream
+            # code (RetrievalResult.random_TP_profiles, Plotter) has them
+            if transit_info is not None:
+                transit_info["full_TP_profile"] = \
+                    self._profile_to_array(transit_profile)
+            if eclipse_info is not None:
+                eclipse_info["full_TP_profile"] = \
+                    self._profile_to_array(eclipse_profile)
+            return transit_depths, transit_info, eclipse_depths, eclipse_info, ln_likelihood
+
+        return ln_likelihood
+
+    def _score_blocks(self, params, params_dict, fit_info, blocks, ret_best_fit=False,
+                      lnlike_per_point=False, return_conditionals=False):
+        """Shared scalar reduction for individual and mapped spectra."""
+        if hasattr(fit_info, "marginal_offsets"):
             if any(not np.all(np.isfinite(r)) for r, _ in blocks.values()):
                 return -np.inf
             value, groups = _nuisance.marginal_loglike(blocks, params_dict, fit_info)
@@ -391,20 +428,8 @@ class CombinedRetriever:
         self.last_params = params
         self.last_ln_like = ln_likelihood.sum()
 
-        if ret_best_fit:
-            # Attach the full (untruncated) T/P profiles so that downstream
-            # code (RetrievalResult.random_TP_profiles, Plotter) has them
-            if transit_info is not None:
-                transit_info["full_TP_profile"] = \
-                    self._profile_to_array(transit_profile)
-            if eclipse_info is not None:
-                eclipse_info["full_TP_profile"] = \
-                    self._profile_to_array(eclipse_profile)
-            return transit_depths, transit_info, eclipse_depths, eclipse_info, ln_likelihood
-
-        if lnlike_per_point:
+        if ret_best_fit or lnlike_per_point:
             return ln_likelihood
-
         return self.last_ln_like
 
     @staticmethod
@@ -464,7 +489,23 @@ class CombinedRetriever:
                 params, transit_calc, eclipse_calc, fit_info,
                 transit_depths, transit_errors, eclipse_depths, eclipse_errors,
                 zero_opacities=zero_opacities, eq_gases=eq_gases, **kwargs)
+        ln_like.calculators = transit_calc, eclipse_calc
         return ln_like
+
+    def _batched_ln_like(self, transit_calc, eclipse_calc, fit_info,
+                         transit_depths, transit_errors, eclipse_depths, eclipse_errors,
+                         zero_opacities=(), batch_size=32):
+        """Build a row-wise likelihood with bounded, opt-in JAX dispatch."""
+        from ._batched_likelihood import BatchedLikelihood
+        gases = _eq_gases(fit_info)
+
+        def scalar(row, **kwargs):
+            return self._ln_like(row, transit_calc, eclipse_calc, fit_info, transit_depths,
+                                 transit_errors, eclipse_depths, eclipse_errors,
+                                 zero_opacities=zero_opacities, eq_gases=gases, **kwargs)
+
+        transit_only = transit_calc is not None and eclipse_calc is None and eclipse_depths is None
+        return BatchedLikelihood(scalar, transit_calc, fit_info, transit_only, batch_size)
 
     def _verbose_ln_like(self, ln_like, fit_info):
         '''Wraps ln_like so that it prints the evaluated parameters on about
@@ -822,7 +863,7 @@ class CombinedRetriever:
                      num_final_samples=100, zero_opacities=(),
                      transit_throughputs=None, eclipse_throughputs=None,
                      n_train_workers=16, marginalize_nuisance=False,
-                     **nautilus_kwargs):
+                     batch_size=None, **nautilus_kwargs):
         """Run nested sampling with Nautilus, a neural network based method."""
         from nautilus import Sampler
         data = (transit_bins, transit_depths, transit_errors,
@@ -833,12 +874,23 @@ class CombinedRetriever:
             data, fit_info, include_condensation, zero_opacities,
             transit_throughputs, eclipse_throughputs)
 
+        prior, likelihood = fit_info._from_unit_interval_array, ln_like
+        if batch_size is not None:
+            if not nautilus_kwargs.get("vectorized", True):
+                raise ValueError("batch_size requires vectorized Nautilus callbacks")
+            nautilus_kwargs["vectorized"] = True
+            nautilus_kwargs.setdefault("n_batch", batch_size)
+            prior = fit_info._from_unit_interval_batch
+            likelihood = self._batched_ln_like(
+                *ln_like.calculators, fit_info, transit_depths, transit_errors,
+                eclipse_depths, eclipse_errors, zero_opacities, batch_size)
+
         train_pool = multiprocessing.get_context("fork").Pool(
             n_train_workers, initializer=_limit_worker_threads)
         nautilus_kwargs["pool"] = (None, train_pool)
 
         sampler = Sampler(
-            fit_info._from_unit_interval_array, ln_like,
+            prior, likelihood,
             n_dim=fit_info._get_num_fit_params(),
             n_live=n_live, n_networks=n_networks, **nautilus_kwargs)
         success = sampler.run(
@@ -858,6 +910,9 @@ class CombinedRetriever:
             "n_eff": sampler.n_eff,
             "success": success,
         }
+        if batch_size is not None:
+            result["batch_counts"] = dict(likelihood.counts)
+            result["n_scalar_fallback"] = likelihood.n_fallback
         equal_samples = dynesty.utils.resample_equal(samples, result["weights"])
         return self._make_result(
             ln_like, fit_info, data, "nautilus", result,

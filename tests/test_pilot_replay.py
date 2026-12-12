@@ -130,6 +130,7 @@ def test_pilot(planet, family):
         assert list(posterior["names"]) == fit.fit_param_names
         x = posterior["x"]
         best = x[np.argmax(posterior["lw"])]
+        rows = _replay_rows(fit, x, posterior["lw"])
     calc = TransitDepthCalculator(include_opacities=GASES, **fit._stellar_grid_options())
     calc.change_wavelength_bins(cfg["bins"])
     args = (calc, None, fit, cfg["obs"]["transit"], cfg["spec"]["transit"]["err"].astype(float),
@@ -137,6 +138,7 @@ def test_pilot(planet, family):
     retriever = CombinedRetriever()
     score = retriever._ln_like(best, *args, eq_gases=_eq_gases(fit))
     print(planet, family, "highest weight logL", score, flush=True)
+    native = _compare(retriever, args, rows, planet+" "+family+" native")
     if family == "p2":
         # All three maximum-weight rows leave the grid below 10 bar.
         assert score == -np.inf
@@ -148,4 +150,80 @@ def test_pilot(planet, family):
         legacy.change_wavelength_bins(cfg["bins"])
         score = retriever._ln_like(best, legacy, *args[1:], eq_gases=_eq_gases(fit))
         print(planet, "pilot_v1 logL", score, flush=True)
+        clipped = _compare(retriever, (legacy, *args[1:]), rows, planet+" pilot_v1")
+        assert np.all(clipped[32:64])
+        assert not np.any(native & ~clipped)
+        for row in rows[clipped & ~native]:
+            params = fit._interpret_param_array(row)
+            sectors = params["transit_terminator"].sectors_from_params(params)
+            assert any(np.any(limb.profile.temperatures > calc.atm.max_temperature)
+                       for limb in sectors)
     assert score == pytest.approx(REFERENCE[planet, family], abs=.005)
+
+
+def _replay_rows(fit, x, lw):
+    rng = np.random.default_rng(20261211)
+    weights = np.exp(lw-np.max(lw))
+    post = x[rng.choice(len(x), 32, p=weights/weights.sum())]
+    cube = rng.random((32, x.shape[1]))
+    prior = fit._from_unit_interval_batch(cube)
+    np.testing.assert_array_equal(prior, [fit._from_unit_interval_array(u) for u in cube])
+    edge = post[:16].copy()
+    for i, row in enumerate(edge):
+        j = rng.integers(len(row))
+        row[j] = fit._from_unit_interval(j, rng.choice([1e-6, 1-1e-6]))
+        for j, name in enumerate(fit.fit_param_names):
+            if name.startswith("sector1.") and name.split(".")[1] in (
+                    "T_top", "T_bottom", "beta", "log_gamma"):
+                k = fit.fit_param_names.index(name.replace("sector1.", "sector2."))
+                row[j], row[k] = (row[k], row[j]) if i % 2 == 0 else (row[j], row[j])
+    return np.vstack([prior, post, edge])
+
+
+def _compare(retriever, args, rows, label):
+    batch = retriever._batched_ln_like(*args, batch_size=16)
+    actual = batch(rows)
+    gases = _eq_gases(args[2])
+    expected = np.array([retriever._ln_like(row, *args, eq_gases=gases) for row in rows])
+    finite = np.isfinite(expected)
+    print(label, "finite", finite.sum(), "equal", (actual == expected).sum(),
+          "fallback", batch.n_fallback, "counts", batch.counts, flush=True)
+    assert batch.n_fallback == 0 and batch.counts["mapped"] > 0
+    assert finite.any() and not np.any(np.isnan(expected))
+    np.testing.assert_array_equal(np.isfinite(actual), finite)
+    np.testing.assert_array_equal(actual, expected)
+    return finite
+
+
+@pytest.mark.parametrize("planet", ["WASP-39", "WASP-94", "HAT-P-18"])
+def test_nautilus_posterior(planet):
+    """Replay independent production Nautilus draws, including stored log L."""
+    import json
+    if not {"PLATON_PILOT", "PLATON_NAUTILUS"} <= os.environ.keys():
+        pytest.skip("Requires pilot and Nautilus archives")
+    slug = planet.lower().replace("-", "")
+    folder = Path(os.environ["PLATON_NAUTILUS"])/f"nautilus_pop_{slug}_2d_notls"
+    cfg, fit = pilot_fit(Path(os.environ["PLATON_PILOT"]), planet, "p2")
+    assert json.loads((folder/"priors.json").read_text())["names"] == fit.fit_param_names
+    rng = np.random.default_rng(94)
+    with np.load(folder/"posterior.npz") as posterior:
+        lw = posterior["logw"]
+        w = np.exp(lw-lw.max())
+        ix = rng.choice(len(w), size=16, p=w/w.sum())
+        u, archived = posterior["u"][ix], posterior["logl"][ix]
+    rows = fit._from_unit_interval_batch(u)
+    np.testing.assert_array_equal(rows, [fit._from_unit_interval_array(row) for row in u])
+    calc = PilotV1Calculator(include_opacities=GASES, **fit._stellar_grid_options())
+    calc.change_wavelength_bins(cfg["bins"])
+    args = (calc, None, fit, cfg["obs"]["transit"], cfg["spec"]["transit"]["err"].astype(float),
+            None, None)
+    retriever = CombinedRetriever()
+    batch = retriever._batched_ln_like(*args, batch_size=8)
+    actual = batch(rows)
+    gases = _eq_gases(fit)
+    expected = np.array([retriever._ln_like(row, *args, eq_gases=gases) for row in rows])
+    print(planet, "Nautilus draws", batch.counts, "exact", np.sum(actual == expected),
+          "max archive delta", np.max(np.abs(expected-archived)), flush=True)
+    assert batch.counts == {"mapped": len(rows)} and np.isfinite(actual).all()
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_allclose(expected, archived, rtol=0, atol=.01)

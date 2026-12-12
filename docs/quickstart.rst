@@ -101,5 +101,26 @@ for the full posterior. PLATON draws excesses conditionally on each unique
 atmospheric sample, then offsets given those excesses. Reconstruction costs
 another forward evaluation per distinct row. The best fit uses the highest
 sampled marginal log posterior and successive conditional medians for the
-integrated parameters. Pointwise scores and leave-one-out diagnostics are
+integrated parameters (labelled ``best_fit_nuisance``, not a joint MAP).
+Pointwise scores and leave-one-out diagnostics are
 unavailable because integrated parameters couple measurements.
+
+Opting into batched transit calls
+---------------------------------
+
+Set ``batch_size=32`` in ``run_nautilus`` to enable vectorized prior and
+likelihood callbacks. The default ``None`` keeps the scalar path. The batch
+size limits the number of atmospheric profiles in a mapped JAX call and
+sets the sampler's ``n_batch`` unless you specify it separately. Each
+terminator sector uses one profile. PLATON pads a short final group before
+the device call and scores only real samples. PLATON still performs
+parameter validation, profile construction, timing and nuisance integration
+on the host. Choose a size by measuring your model and device.
+
+For a batched run, ``result.batch_counts`` records mapped rows, rejected
+rows and scalar evaluations grouped by reason. ``result.n_scalar_fallback``
+counts those scalar evaluations. Eclipse or joint fits, Mie scattering,
+per-visit stellar settings, CLR fits and sampled limb fraction endpoints
+use the scalar evaluator. Rejected atmospheres retain zero likelihood.
+Full diagnostic spectra and nuisance reconstruction use scalar calls and
+are excluded from these counts. Batching does not enable marginalization.

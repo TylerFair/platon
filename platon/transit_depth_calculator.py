@@ -8,6 +8,19 @@ from .TP_profile import Profile
 from .terminator import TwoSectorTerminator
 
 
+def unpack_depths(packed, fraction):
+    """Decode either scalar core, mixing partial clouds in float64."""
+    if 0 < fraction < 1:
+        cloudy, clear, unbound = fm.split_transit_dual_result(packed)
+        return fraction * cloudy.astype(float) + (1 - fraction) * clear.astype(float), unbound
+    depths, unbound = fm.split_transit_result(packed)
+    return depths.astype(float), unbound
+
+
+def combine_limbs(cold, hot, fraction):
+    return fraction * cold + (1 - fraction) * hot, {"cold_depths": cold, "hot_depths": hot}
+
+
 class TransitDepthCalculator:
     def __init__(self, include_condensation=True, ref_pressure=1e5,
                  include_opacities=DEFAULT_OPACITIES,
@@ -282,8 +295,7 @@ class TransitDepthCalculator:
             cold_wavelengths, cold_depths, cold_info = run_sector(
                 t_p_profile.cold)
             _, hot_depths, hot_info = run_sector(t_p_profile.hot)
-            depths = fraction * cold_depths + (1 - fraction) * hot_depths
-            limbs = {"cold_depths": cold_depths, "hot_depths": hot_depths}
+            depths, limbs = combine_limbs(cold_depths, hot_depths, fraction)
             if not full_output:
                 return cold_wavelengths, depths, limbs if return_limb_depths else None
 
@@ -365,12 +377,8 @@ class TransitDepthCalculator:
         elif 0 < cloud_fraction < 1 and min_cross_sec == 1e-99:
             # Fused core: shares abundances, hydrostatics, absorption opacity,
             # and the tau matmul, then adds each terminator's scattering.
-            cloudy, clear_binned, unbound = fm.split_transit_dual_result(
-                np.asarray(fm.transit_depths_dual_core(
-                    cfg, self.atm.device_data(), inputs)))
-            binned = cloud_fraction * np.array(cloudy, dtype=np.float64) + \
-                (1 - cloud_fraction) * np.array(clear_binned,
-                                                dtype=np.float64)
+            packed = fm.transit_depths_dual_core(cfg, self.atm.device_data(), inputs)
+            binned, unbound = unpack_depths(np.asarray(packed), cloud_fraction)
         elif 0 < cloud_fraction < 1:
             # Non-default min_cross_sec: its floor applies per terminator,
             # which the fused core cannot reproduce; run both separately
@@ -386,9 +394,8 @@ class TransitDepthCalculator:
                                                 dtype=np.float64)
             unbound = unbound or clear_unbound
         else:
-            binned, unbound = fm.split_transit_result(np.asarray(
-                fm.transit_depths_core(cfg, self.atm.device_data(), inputs)))
-            binned = np.array(binned, dtype=np.float64)
+            packed = fm.transit_depths_core(cfg, self.atm.device_data(), inputs)
+            binned, unbound = unpack_depths(np.asarray(packed), cloud_fraction)
 
         if unbound:
             raise AtmosphereError("Atmosphere unbound: height > hill radius")
