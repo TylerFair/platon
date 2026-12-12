@@ -25,6 +25,7 @@ class Budget:
     draws: int = 16384
     replicates: int = 2
     posterior_samples: int = 2000
+    patience: int = 20
 
     def __post_init__(self):
         if (any(type(x) is not int or x < 1 for x in vars(self).values())
@@ -58,7 +59,7 @@ def run(retriever, data, fit_info, *, budget=None, criteria=None, seed=0, region
         architecture=None, checkpoint=None, fallback_calls=None, num_final_samples=100,
         **target_options):
     from .proposal import freeze
-    from .training import observations, simulate, train
+    from .training import holdout, observations, simulate, train
 
     budget = budget or Budget()
     criteria = criteria or Criteria()
@@ -90,8 +91,9 @@ def run(retriever, data, fit_info, *, budget=None, criteria=None, seed=0, region
     model = proposal = None
     result = None
     # Fine-tune on every simulation so far. Training only on draws from a
-    # narrow proposal would narrow the next proposal further.
-    pool_u, pool_f = [], []
+    # narrow proposal would narrow the next proposal further. Each simulation
+    # keeps its training or validation role in every round.
+    pool_u, pool_f, pool_h = [], [], []
     for i in range(budget.rounds):
         attempt = dict(stage="pilot", round=i+1, trials=budget.simulations)
         report["attempts"].append(attempt)
@@ -100,14 +102,16 @@ def run(retriever, data, fit_info, *, budget=None, criteria=None, seed=0, region
             attempt["valid"] = len(u)
             pool_u.append(u)
             pool_f.append(f)
+            pool_h.append(holdout(rng, len(u)))
             u, f = np.concatenate(pool_u), np.concatenate(pool_f)
             attempt["training_rows"] = len(u)
             if len(u) < 2:
                 attempt.update(passed=False, error="Too few valid simulations")
                 continue
-            model, loss = train(u, f, rng, steps=budget.steps, model=model,
-                                architecture=arch, checkpoint=checkpoint)
-            attempt["loss"] = loss
+            model, attempt["training"] = train(
+                u, f, rng, steps=budget.steps, model=model, architecture=arch,
+                checkpoint=checkpoint, held_out=np.concatenate(pool_h),
+                patience=budget.patience)
             proposal = freeze(model, obs, rng, budget.pilot_draws)
             attempt.update(estimate(target, proposal, seed=int(rng.integers(2**63)),
                                     n=budget.pilot_draws, replicates=budget.replicates,

@@ -43,13 +43,22 @@ final thresholds to its size so that a pilot pass predicts a final pass:
 the ESS floor by ``pilot_draws / draws`` and the agreement tolerances by
 ``sqrt(draws / pilot_draws)`` (``report["pilot_criteria"]``). Only the
 final check decides the result.
-Each training step uses a batch of 128 simulations. The defaults pass about
-30 times over the training set. Keep ``steps`` in proportion when changing
-``simulations``. A flow trained for many passes over a few hundred
-simulations becomes overconfident and can be a worse proposal than the prior.
-The optional checkpoint holds the last model update and its architecture.
-Load it with ``platon.sbi.training.load(path)``. It excludes observations,
-optimizer state, frozen mixture and diagnostics.
+Each training step uses a batch of 128 simulations. A tenth of each round's
+valid simulations is held out for validation and keeps that role in later
+rounds. The validation loss is computed before the first update and after
+every pass over the training rows. Training stops after ``patience`` passes
+(20) without improvement, or after ``steps`` updates, and returns the model
+with the lowest validation loss. ``steps`` is therefore a cap, not a setting
+to balance against ``simulations``: a flow trained for many passes over a few
+hundred simulations becomes overconfident and can be a worse proposal than
+the prior, and early stopping prevents that. A fine-tuning round that only
+makes the validation loss worse returns the previous flow unchanged.
+``attempt["training"]`` records the steps taken, the best step, the
+training and validation losses and the validation history.
+The optional checkpoint holds the best-validation flow, the final update and
+the architecture. Load them with ``platon.sbi.training.load(path)`` and
+``load(path, "last")``. It excludes observations, optimizer state, frozen
+mixture and diagnostics.
 
 The default of two rounds bounds adaptation. Given a usable proposal,
 a separate final check runs once, even if the smaller pilot checks failed.

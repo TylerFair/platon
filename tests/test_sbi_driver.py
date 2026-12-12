@@ -62,7 +62,7 @@ def test_pilot_failure(monkeypatch):
     import jax
     import platon.sbi.driver as driver
     r, args = example()
-    stages, rows = [], []
+    stages, rows, held = [], [], []
 
     def simulate(target, rng, n, proposal):
         stages.append(proposal)
@@ -70,7 +70,9 @@ def test_pilot_failure(monkeypatch):
 
     def train(u, f, rng, model, **kwargs):
         assert (model is None) == (len(stages) == 1)
+        assert kwargs["patience"] == 20 and len(kwargs["held_out"]) == len(u)
         rows.append(len(u))
+        held.append(kwargs["held_out"])
         return NPE(jax.random.PRNGKey(7), 3, 2, np.zeros(3), np.ones(3),
                    layers=2, width=8, K=4, cdim=4, ewidth=8, edepth=1), 0.
 
@@ -78,18 +80,21 @@ def test_pilot_failure(monkeypatch):
     monkeypatch.setattr(training, "train", train)
     monkeypatch.setattr(driver.Target, "__call__", lambda t, u: u[:, 0])
     monkeypatch.setattr(r, "_make_ln_like", lambda *a: np.sum)
-    budget = Budget(simulations=4, pilot_draws=64, draws=128, rounds=2)
+    budget = Budget(simulations=20, pilot_draws=64, draws=128, rounds=2)
     with pytest.raises(DiagnosticsError) as err:
         r.run_sbi(*args, budget=budget)
     report = err.value.is_diagnostics
     assert stages[0] is None and stages[1] is not None
-    assert rows == [4, 8]  # fine-tuning keeps the prior simulations
+    assert rows == [20, 40]  # fine-tuning keeps the prior simulations
+    # Two of each round's 20 simulations validate only, in every round.
+    assert [h.sum() for h in held] == [2, 4]
+    np.testing.assert_array_equal(held[1][:20], held[0])
     pilot, final = report["pilot_criteria"], report["criteria"]
     assert pilot.min_ess == 500 and final.min_ess == 1000
     assert pilot.logz_tol == pytest.approx(final.logz_tol*2**.5)
     assert pilot.mass_tol == pytest.approx(final.mass_tol*2**.5)
     assert pilot.cdf_tol == pytest.approx(final.cdf_tol*2**.5)
-    assert report["simulation_trials"] == 8
+    assert report["simulation_trials"] == 40
     assert report["fallback"] is None
     assert [s["stage"] for s in report["attempts"]] == ["pilot", "pilot", "final"]
     streams = [s for a in report["attempts"] for s in a["streams"]]
