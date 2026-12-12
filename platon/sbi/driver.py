@@ -19,11 +19,11 @@ class DiagnosticsError(RuntimeError):
 
 @dataclass(frozen=True)
 class Budget:
-    simulations: int = 4096
-    steps: int = 1000
-    rounds: int = 2
-    pilot_draws: int = 2048
-    draws: int = 16384
+    simulations: int = 16384
+    steps: int = 20000
+    rounds: int = 4
+    pilot_draws: int = 4096
+    draws: int = 32768
     replicates: int = 2
     posterior_samples: int = 2000
     patience: int = 20
@@ -75,7 +75,7 @@ def run(retriever, data, fit_info, *, budget=None, criteria=None, seed=0, region
         midpoint = target.physical(np.full((1, target.dim), .5))[0]
         regions = {f"{name} > {midpoint[j]:.8g}": lambda x, j=j: x[:, j] > midpoint[j]
                    for j, name in enumerate(target.names)}
-    arch = dict(cdim=32, ewidth=64, edepth=2, layers=4, K=8, width=64)
+    arch = dict(cdim=64, ewidth=256, edepth=2, layers=8, K=10, width=256)
     arch.update(architecture or {})
     # A pilot check predicts the final one. Scale its ESS floor with the draw
     # count and its agreement tolerances with the Monte Carlo error.
