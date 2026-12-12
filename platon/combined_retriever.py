@@ -235,7 +235,7 @@ class CombinedRetriever:
                  measured_eclipse_errors, ret_best_fit=False,
                  lnlike_per_point=False,
                  zero_opacities=[], eq_gases=(), return_conditionals=False,
-                 _prepare_only=False):
+                 _prepare_only=False, _return_blocks=False):
         '''Returns -inf if params are invalid.  Otherwise, returns the total
         log likelihood; or the log likelihood of every data point if
         lnlike_per_point; or (transit depths, transit info dict, eclipse
@@ -386,6 +386,9 @@ class CombinedRetriever:
 
         except AtmosphereError:
             return -np.inf
+
+        if _return_blocks:
+            return blocks
 
         ln_likelihood = self._score_blocks(params, params_dict, fit_info, blocks,
                                            ret_best_fit, lnlike_per_point, return_conditionals)
