@@ -7,6 +7,7 @@ import emcee
 from dynesty import NestedSampler
 import dynesty.utils
 
+from . import _nuisance
 from .psis import psisloo
 from .transit_depth_calculator import TransitDepthCalculator
 from .eclipse_depth_calculator import EclipseDepthCalculator
@@ -184,16 +185,6 @@ class CombinedRetriever:
         return names
 
     @staticmethod
-    def _apply_offsets(depths, params_dict, kind):
-        """Adds each named offset in params_dict[kind + "_offsets"] (kind is
-        "transit" or "eclipse") to its index range of the calculated depths,
-        in place."""
-        offsets = params_dict.get(kind + "_offsets")
-        if offsets is not None:
-            for name, (start, end) in offsets.items():
-                depths[start:end] += params_dict[name]
-
-    @staticmethod
     def _visit_hets(params, n_points):
         """T_het, het_cov_frac, T_het2, het2_cov_frac, as arrays with one value per point
         if any visit in transit_visits has its own value."""
@@ -218,14 +209,6 @@ class CombinedRetriever:
         vmrs_with_bkg = np.exp(clrs_with_bkg + np.log(geometric_mean))
         assert(np.around(np.sum(vmrs_with_bkg), decimals=5) == 1)
         return vmrs_with_bkg
-
-    @staticmethod
-    def _gaussian_ln_like(model, measured, errors, error_excess):
-        """Log likelihood of each measured depth, with error_excess added in
-        quadrature to its error."""
-        variance = errors**2 + error_excess**2
-        return -0.5 * ((model - measured)**2 / variance +
-                       np.log(2 * np.pi * variance))
 
     @staticmethod
     def _check_profile(profile):
@@ -297,9 +280,7 @@ class CombinedRetriever:
             part_size=10.**params_dict["log_part_size"], ri=ri,
             P_quench=10.**params_dict["log_P_quench"],
             full_output=ret_best_fit, zero_opacities=zero_opacities)
-        error_excess = params_dict["error_excess"]
-
-        ln_likelihood = np.array([])
+        blocks = {}
         transit_depths = transit_info = eclipse_depths = eclipse_info = None
 
         try:
@@ -322,10 +303,9 @@ class CombinedRetriever:
                     transit_profile, cloud_fraction=cloud_fraction,
                     **self._visit_hets(params_dict, len(measured_transit_depths)),
                     **depth_kwargs)
-                self._apply_offsets(transit_depths, params_dict, "transit")
-                ln_likelihood = np.append(ln_likelihood, self._gaussian_ln_like(
-                    transit_depths, measured_transit_depths,
-                    measured_transit_errors, error_excess))
+                blocks["transit"] = _nuisance.residual_block(
+                    "transit", transit_depths, measured_transit_depths,
+                    measured_transit_errors, params_dict)
 
             if measured_eclipse_depths is not None:
                 if params_dict["profile_type"] == "isothermal" and params_dict["T"] is None:
@@ -338,14 +318,16 @@ class CombinedRetriever:
                 _, eclipse_depths, eclipse_info = eclipse_calc.compute_depths(
                     eclipse_profile, T_het=params_dict["T_het"],
                     het_cov_frac=params_dict["het_cov_frac"], **depth_kwargs)
-                self._apply_offsets(eclipse_depths, params_dict, "eclipse")
-                ln_likelihood = np.append(ln_likelihood, self._gaussian_ln_like(
-                    eclipse_depths, measured_eclipse_depths,
-                    measured_eclipse_errors, error_excess))
+                blocks["eclipse"] = _nuisance.residual_block(
+                    "eclipse", eclipse_depths, measured_eclipse_depths,
+                    measured_eclipse_errors, params_dict)
 
         except AtmosphereError:
             return -np.inf
 
+        ln_likelihood = np.concatenate([
+            _nuisance.pointwise(*block) for block in blocks.values()
+        ]) if blocks else np.array([])
         if not ret_best_fit and np.any(np.isnan(ln_likelihood)):
             # A numerical failure in the forward model must not reach the
             # sampler: nautilus trains its networks on log likelihoods and
@@ -808,6 +790,7 @@ class CombinedRetriever:
                              transit_terminator=None,
                              stellar_grid=None, logg_star=4.5, feh_star=0.,
                              transit_visits=None,
+                             transit_error_excesses=None, eclipse_error_excesses=None,
                              **profile_kwargs):
         '''Get a :class:`.FitInfo` object filled with best guess values.  A few
         parameters are required, but others can be set to default values if you
@@ -843,6 +826,11 @@ class CombinedRetriever:
             sqrt(error**2 + error_excess**2).  Fit for it (e.g. with a
             uniform prior from 0 to 1e-4) to account for underestimated
             errors or scatter the model cannot explain.
+        transit_error_excesses, eclipse_error_excesses : dict, optional
+            Map parameter names to non-overlapping (start, end) ranges,
+            excluding end. Each excess adds in quadrature to the measurement
+            errors and global error_excess. Use the same name for a shared
+            excess across transit and eclipse. Each defaults to zero.
         transit_offsets : dict, optional
             Per-instrument offsets for transit data, as a dict mapping each
             offset parameter name to the (start, end) indices of the data it
@@ -924,35 +912,10 @@ class CombinedRetriever:
                         "{}={}".format(name, current, name, value))
                 all_variables[name] = value
 
-        offset_names = set()
-        for kind, offsets in (("transit", transit_offsets),
-                              ("eclipse", eclipse_offsets)):
-            if offsets is None:
-                continue
-            for name, index_range in offsets.items():
-                if name in all_variables and name not in offset_names:
-                    raise ValueError(
-                        "Offset name {} conflicts with an existing "
-                        "parameter".format(name))
-                if len(index_range) != 2 or \
-                   not 0 <= index_range[0] < index_range[1]:
-                    raise ValueError(
-                        "Range for offset {} must be (start, end) with "
-                        "0 <= start < end".format(name))
-                all_variables[name] = 0
-                offset_names.add(name)
-
-            sorted_ranges = sorted(offsets.items(), key=lambda kv: kv[1][0])
-            for (name1, range1), (name2, range2) in zip(
-                    sorted_ranges, sorted_ranges[1:]):
-                if range1[1] > range2[0]:
-                    raise ValueError(
-                        "{} offsets {} {} and {} {} overlap".format(
-                            kind, name1, tuple(range1), name2, tuple(range2)))
-        
         for visit in transit_visits or {}:
             for name in _HET_PARAMS:
                 all_variables["{}.{}".format(visit, name)] = None
 
+        _nuisance.register_ranges(all_variables)
         fit_info = FitInfo(all_variables)
         return fit_info
