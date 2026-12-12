@@ -75,7 +75,7 @@ class TransitDepthCalculator:
                        full_output=False, min_abundance=1e-99,
                        min_cross_sec=1e-99, stellar_blackbody=False,
                        zero_opacities=[], T_het2=None, het2_cov_frac=None,
-                       return_limb_depths=False):
+                       return_limb_depths=False, _prepare_only=False):
         '''
         Computes transit depths at a range of wavelengths.  To choose bins,
         call change_wavelength_bins().
@@ -220,6 +220,9 @@ class TransitDepthCalculator:
        '''
         hets = [T_star if T_het is None else T_het, 0 if het_cov_frac is None else het_cov_frac,
                 T_star if T_het2 is None else T_het2, 0 if het2_cov_frac is None else het2_cov_frac]
+        if _prepare_only and (full_output or min_cross_sec != 1e-99 or
+                              any(np.ndim(x) for x in hets)):
+            raise ValueError("Unsupported preparation for batched transit")
         if any(np.ndim(x) for x in hets):
             # Per-bin heterogeneities: one calculation per distinct set
             kwargs, code = dict(locals()), self.compute_depths.__code__
@@ -259,7 +262,7 @@ class TransitDepthCalculator:
                 full_output=full_output, min_abundance=min_abundance,
                 min_cross_sec=min_cross_sec,
                 stellar_blackbody=stellar_blackbody,
-                zero_opacities=zero_opacities)
+                zero_opacities=zero_opacities, _prepare_only=_prepare_only)
 
             def run_sector(sector):
                 return self.compute_depths(
@@ -274,6 +277,8 @@ class TransitDepthCalculator:
                 return run_sector(
                     t_p_profile.cold if fraction == 1 else t_p_profile.hot)
 
+            if _prepare_only:
+                return run_sector(t_p_profile.cold) + run_sector(t_p_profile.hot)
             cold_wavelengths, cold_depths, cold_info = run_sector(
                 t_p_profile.cold)
             _, hot_depths, hot_info = run_sector(t_p_profile.hot)
@@ -339,6 +344,10 @@ class TransitDepthCalculator:
                 prep_kwargs = prep_kwargs_clear
 
         cfg, inputs, host = prepare_forward_inputs(self.atm, **prep_kwargs)
+        if _prepare_only:
+            # Keep the host preparation and all physical validity checks
+            # identical for mapped and individual JAX calls.
+            return ((cfg, inputs, cloud_fraction),)
 
         if full_output:
             out = fm.transit_core(cfg, self.atm.device_data(), inputs)
