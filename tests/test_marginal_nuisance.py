@@ -78,3 +78,63 @@ def test_uniform_offset(bounds):
                     *bounds, epsabs=0, epsrel=1e-10)[0]
     result, _, _ = nuisance.offset_integral(residual, errors**2, fit.all_params["a"])
     assert result == pytest.approx(np.log(integral/(bounds[1]-bounds[0])), abs=1e-11)
+
+
+@pytest.mark.parametrize("shift", [-.7, .15, 1.2])
+def test_joint_integral(shift):
+    fit = make_fit(transit_offsets={"a": (0, 2)})
+    fit.add_uniform_fit_param("a", -.4, .9)
+    fit.add_uniform_fit_param("error_excess", .01, 2.)
+    r = np.array([shift, -.2, .4])
+    errors = np.array([.08, .3, .5])
+
+    def explicit(s):
+        sigma = np.hypot(errors, s)
+        def likelihood(a):
+            z = (r + [a, a, 0]) / sigma
+            return np.exp(-.5*z.dot(z)) / ((2*np.pi)**1.5 * sigma.prod())
+        return quad(likelihood, -.4, .9, epsabs=1e-12)[0] / 1.3
+
+    expected = np.log(quad(explicit, .01, 2., epsabs=1e-12)[0] / 1.99)
+    reduced = nuisance.reduce_fit_info(fit)
+    params = reduced._interpret_param_array([])
+    result, groups = nuisance.marginal_loglike({"transit": (r, errors**2)}, params, reduced)
+    assert result == pytest.approx(expected, abs=1e-9)
+    finer = nuisance.integrate_excess(groups["error_excess"][0], fit.all_params,
+                                       "error_excess", panel_width=.25)[0]
+    assert finer == pytest.approx(result, abs=1e-10)
+
+
+def test_narrow_excess_near_zero():
+    fit = make_fit()
+    fit.add_uniform_fit_param("error_excess", 0, 100.)
+    # For two identical zero residuals the integral is an arctangent.
+    sigma = 1.e-7
+    group = {None: (np.zeros(2), np.full(2, sigma**2))}
+    value, _ = nuisance.integrate_excess(group, fit.all_params, "error_excess")
+    assert value == pytest.approx(np.log(np.arctan(100/sigma)/(200*np.pi*sigma)), abs=1e-10)
+
+
+def test_coupled_excesses_keep_offset_and_global_sampled():
+    fit = make_fit(transit_offsets={"a": (0, 3)}, eclipse_offsets={"a": (0, 1)},
+                   transit_error_excesses={"s": (0, 2)}, eclipse_error_excesses={"b": (0, 1)})
+    for name in ("a", "s", "b", "error_excess"):
+        fit.add_uniform_fit_param(name, 0, 1)
+    reduced = nuisance.reduce_fit_info(fit)
+    assert reduced.fit_param_names == ["a", "error_excess"]
+    assert reduced.marginal_excesses == {"s", "b"}
+    assert fit.fit_param_names == ["a", "s", "b", "error_excess"]
+
+
+def test_shared_range_excess_and_independent_group():
+    fit = make_fit(transit_error_excesses={"s": (0, 1), "b": (1, 2)},
+                   eclipse_error_excesses={"s": (0, 1)})
+    for name in ("s", "b"):
+        fit.add_uniform_fit_param(name, 0, 2.)
+    reduced = nuisance.reduce_fit_info(fit)
+    blocks = {"transit": (np.array([3., 1.]), np.ones(2)),
+              "eclipse": (np.array([-4.]), np.ones(1))}
+    result, _ = nuisance.marginal_loglike(blocks, reduced._interpret_param_array([]), reduced)
+    def average(residual):
+        return quad(lambda s: norm.pdf(residual, scale=np.hypot(1., s)).prod(), 0, 2)[0]/2
+    assert result == pytest.approx(np.log(average([3., -4.]) * average([1.])), abs=1e-10)

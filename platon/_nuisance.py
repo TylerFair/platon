@@ -1,6 +1,8 @@
 """Independent Gaussian depth errors and per-dataset nuisance parameters."""
+import copy
+
 import numpy as np
-from scipy.special import log_ndtr
+from scipy.special import log_ndtr, logsumexp
 
 from ._params import _GaussianParam, _UniformParam
 
@@ -123,3 +125,123 @@ def group_loglike(group, priors, excess=0.):
         else:
             total += offset_integral(residual, variance + extra, priors[name])[0]
     return total
+
+
+def _owners(params, offset, excesses):
+    """Integrated excesses covering an offset. None means fixed variance."""
+    owners = set()
+    for kind in ("transit", "eclipse"):
+        bounds = (params.get(kind + "_offsets") or {}).get(offset)
+        if bounds is None:
+            continue
+        start, end = bounds
+        covered = 0
+        for name, (a, b) in (params.get(kind + "_error_excesses") or {}).items():
+            overlap = min(end, b) - max(start, a)
+            if name in excesses and overlap > 0:
+                covered += overlap
+                owners.add(name)
+        if covered < end - start:
+            owners.add(None)
+    return owners
+
+
+def reduce_fit_info(fit):
+    """Select independent one-dimensional integrals without changing priors.
+
+    If both global and local excesses are fitted, condition on the sampled
+    global one. Keep offsets coupling multiple integrals in the sampler too.
+    """
+    params = {name: prior.best_guess for name, prior in fit.all_params.items()}
+    eligible = set(fit.fit_param_names)
+    for pair in getattr(fit, "ordered_pairs", []):
+        eligible.difference_update(pair)
+    offsets, excesses = set(), {"error_excess"}
+    for kind in ("transit", "eclipse"):
+        offsets.update(params.get(kind + "_offsets") or {})
+        excesses.update(params.get(kind + "_error_excesses") or {})
+    for name in (offsets | excesses) & eligible:
+        prior = fit.all_params[name]
+        if isinstance(prior, _UniformParam):
+            if not np.isfinite(prior.high_lim - prior.low_lim) or prior.high_lim <= prior.low_lim:
+                raise ValueError(f"Invalid bounds for {name}")
+            if name in excesses and prior.low_lim < 0:
+                eligible.remove(name)
+        elif isinstance(prior, _GaussianParam) and name in offsets:
+            if not np.isfinite(prior.std) or prior.std <= 0:
+                raise ValueError(f"Invalid prior width for {name}")
+        else:
+            eligible.remove(name)
+    excesses &= eligible
+    if len(excesses) > 1:
+        excesses.discard("error_excess")
+    offsets = {name for name in offsets & eligible
+               if len(_owners(params, name, excesses)) <= 1}
+    if not offsets and not excesses:
+        return fit
+    reduced = copy.deepcopy(fit)
+    reduced.marginal_offsets = offsets
+    reduced.marginal_excesses = excesses
+    reduced.fit_param_names = [n for n in fit.fit_param_names if n not in offsets | excesses]
+    return reduced
+
+
+# Gauss-Legendre panels in t = log(1 + (s - low)/scale). This resolves the
+# small-noise end even when the prior extends many orders beyond the errors.
+_NODES, _WEIGHTS = np.polynomial.legendre.leggauss(12)
+
+
+def _panel_logs(group, priors, low, scale, left, right):
+    half = (right - left) / 2
+    t = left[:, None] + half[:, None] * (1 + _NODES)
+    s = low + scale * np.expm1(t)
+    log_f = group_loglike(group, priors, s.ravel()).reshape(t.shape)
+    return np.log(half * scale) + logsumexp(log_f + t + np.log(_WEIGHTS), axis=1)
+
+
+def integrate_excess(group, priors, name, panel_width=.5):
+    """Return log prior average and panels for conditional sampling.
+
+    Compare each panel to its two halves. Sum absolute panel discrepancies
+    relative to the full integral so cancellation cannot mask a missed peak.
+    """
+    prior = priors[name]
+    low, high = prior.low_lim, prior.high_lim
+    scale = np.hypot(low, np.sqrt(min(v.min() for _, v in group.values())))
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Excess integration requires positive finite errors")
+    limit = np.log1p((high - low) / scale)
+    edges = np.linspace(0, limit, 1 + int(np.ceil(limit / panel_width)))
+    left, right = edges[:-1], edges[1:]
+    logs = _panel_logs(group, priors, low, scale, left, right)
+    for _ in range(40):
+        mid = (left + right) / 2
+        a, b = np.r_[left, mid], np.r_[mid, right]
+        halves = _panel_logs(group, priors, low, scale, a, b)
+        refined = np.logaddexp(*np.split(halves, 2))
+        total = logsumexp(refined)
+        if not np.isfinite(total):
+            return -np.inf, None
+        error = np.abs(np.exp(logs - total) - np.exp(refined - total))
+        if error.sum() < 1e-9:
+            return total - np.log(high - low), (scale, a, b, halves)
+        split = error > 1e-9 / len(logs)
+        both = np.tile(split, 2)
+        left = np.r_[left[~split], a[both]]
+        right = np.r_[right[~split], b[both]]
+        logs = np.r_[logs[~split], halves[both]]
+    raise ArithmeticError(f"Excess quadrature did not converge for {name}")
+
+
+def marginal_loglike(blocks, params, fit):
+    """Log likelihood and conditional data for each independent integral."""
+    groups = group_rows(blocks, params, fit.marginal_offsets, fit.marginal_excesses)
+    total, conditionals = 0., {}
+    for name, group in groups.items():
+        if name is None:
+            value, panels = group_loglike(group, fit.all_params), None
+        else:
+            value, panels = integrate_excess(group, fit.all_params, name)
+        total += value
+        conditionals[name] = group, panels
+    return total, conditionals
