@@ -268,3 +268,33 @@ depths without an offset, or the first fitted visit if ambiguous. Stored
 samples retain the original offsets. For a marginal fit,
 ``best_fit_nuisance`` marks successive conditional medians at the best
 marginal sample. This estimate is not a joint MAP.
+
+Calibrating the response
+========================
+
+Supply coefficients from your light-curve analysis when available.
+For a circular orbit, install ``platon[timing]`` and use the calibration
+helper to generate one coefficient per bin, for example
+
+.. code-block:: python
+
+    from platon.timing import calibrate_time_shifts
+
+    coefficients = calibrate_time_shifts(
+        period=4.0, a_rs=12., b=.4, rp_rs=[.10, .101],
+        limb_darkening=[[.3, .2], [.25, .15]], law="quadratic",
+        cadence=60., window=(-12000., 12000.), exposure=55.)
+
+Pass the resulting vector as ``time_shift_coefficients``. Period is in
+days. Alternatively supply inclination ``inc`` in degrees in place of
+``b``. The window, cadence and exposure are in seconds. For gaps use
+``times`` (retained mid-exposure seconds relative to conjunction) in
+place of window and cadence. Optional flux ``errors`` set the fit weights.
+
+The helper simulates the first-order change of two semicircles separated
+perpendicular to the instantaneous projected velocity. It integrates the
+visible arcs and fits the linearized batman midpoint and radius by weighted
+least squares. Use ``fit_trend=True`` to also fit a constant and linear
+baseline. The helper holds quadratic or power2 limb darkening and geometry
+fixed. For eccentric orbits, large asymmetries, correlated noise or
+different fitted systematics, calibrate with your actual fitting pipeline.
