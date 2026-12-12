@@ -9,6 +9,16 @@ def _default_pressures():
     return np.logspace(np.log10(MIN_P), np.log10(MAX_P), NUM_LAYERS)
 
 
+def two_point_temperatures(pressures, T_top, T_bottom):
+    """Interpolate in log pressure, broadcasting over endpoint pairs."""
+    log_bottom = np.log10(1e5)  # 1 bar in Pa
+    f = np.clip((log_bottom - np.log10(pressures)) /
+                (log_bottom - np.log10(MIN_P)), 0., 1.)
+    top = np.asarray(T_top, dtype=np.float64)[..., None]
+    bottom = np.asarray(T_bottom, dtype=np.float64)[..., None]
+    return bottom + (top - bottom) * f
+
+
 class Profile:
     """A temperature/pressure profile.
 
@@ -17,6 +27,7 @@ class Profile:
     the temperatures on the default pressure grid::
 
         Profile.isothermal(1000)
+        Profile.two_point(T_top, T_bottom)
         Profile.parametric(T0, P1, alpha1, alpha2, P3, T3)
         Profile.guillot(T_star, Rs, a, Mp, Rp, beta, log_k_th, log_gamma)
         Profile.radiative_solution(T_star, Rs, a, Mp, Rp, beta, ...)
@@ -63,6 +74,8 @@ class Profile:
                     params_dict[name[:-len(suffix)]] = value
         if profile_type == "isothermal":
             return cls.isothermal(params_dict["T"])
+        elif profile_type == "two_point":
+            return cls.two_point(params_dict["T_top"], params_dict["T_bottom"])
         elif profile_type == "parametric":
             return cls.parametric(
                 params_dict["T0"], 10**params_dict["log_P1"],
@@ -89,6 +102,14 @@ class Profile:
         temperatures = np.interp(np.log10(_default_pressures()),
                                  np.log10(P_profile), T_profile)
         return cls._parameterized(temperatures, "arrays", {})
+
+    @classmethod
+    def two_point(cls, T_top, T_bottom):
+        """Set temperatures (K) at MIN_P and 1 bar, linear in log pressure
+        between them and isothermal at T_bottom deeper than 1 bar."""
+        temperatures = two_point_temperatures(_default_pressures(), T_top, T_bottom)
+        return cls._parameterized(temperatures, "two_point",
+                                  dict(T_top=T_top, T_bottom=T_bottom))
 
     @classmethod
     def isothermal(cls, T_day):

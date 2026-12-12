@@ -62,6 +62,24 @@ abundances, and optical depths.
 :download:`Download the complete spectrum example
 <../examples/two_sector_transit.py>`.
 
+Using two-point profiles
+========================
+
+Use ``Profile.two_point(T_top=900, T_bottom=1400)`` to set the temperature
+in kelvin at the model top (10⁻⁴ Pa) and at 1 bar (10⁵ Pa). Temperature
+varies linearly with log pressure between these anchors and stays at
+``T_bottom`` deeper than 1 bar. Either anchor may be hotter.
+
+Use this profile for both sectors of a ``TwoSectorTerminator`` and fit
+``sector1.T_top``, ``sector1.T_bottom``, ``sector2.T_top`` and
+``sector2.T_bottom``. As for Guillot profiles, the mean temperature from
+0.1 mbar to 1 bar determines the cold and hot labels for crossing profiles.
+
+For a single terminator, pass ``transit_profile_type="two_point"`` with
+``T_top_transit`` and ``T_bottom_transit`` to ``get_default_fit_info``.
+For an eclipse, use ``profile_type="two_point"``, ``T_top`` and ``T_bottom``.
+The unsuffixed values also serve as defaults for the transit profile.
+
 Using Guillot profiles
 ======================
 

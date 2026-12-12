@@ -82,6 +82,24 @@ class TestTPProfile(unittest.TestCase):
         self.assertTrue(np.all(np.diff(p.temperatures) > 0))
 
 
+def test_two_point_anchors_and_broadcast():
+    from platon.TP_profile import two_point_temperatures
+    from platon.params import MIN_P
+
+    pressures = np.array([MIN_P, np.sqrt(MIN_P * 1e5), 1e5, 1e7])
+    actual = two_point_temperatures(pressures, [700, 1500, 900], [1500, 700, 900])
+    np.testing.assert_allclose(actual, [[700, 1100, 1500, 1500],
+                                        [1500, 1100, 700, 700],
+                                        [900, 900, 900, 900]])
+    params = dict(T_top=700, T_bottom=1200, T_top_transit=900)
+    day = Profile.from_params_dict("two_point", params)
+    transit = Profile.from_params_dict("two_point", params, suffix="_transit")
+    assert day.profile_params == {"T_top": 700, "T_bottom": 1200}
+    assert transit.profile_params == {"T_top": 900, "T_bottom": 1200}
+    expected = np.interp(np.log10(transit.pressures), [-4, 5], [900, 1200])
+    np.testing.assert_allclose(transit.temperatures, expected)
+
+
 if __name__ == '__main__':
     unittest.main()
     

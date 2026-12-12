@@ -340,5 +340,27 @@ class TestTwoSectorForwardModel(unittest.TestCase):
                 transit_terminator=model)
 
 
+def test_two_point_crossing_sectors():
+    from platon.combined_retriever import CombinedRetriever
+    from platon.terminator import label_by_temperature
+
+    model = TwoSectorTerminator(TerminatorSector(Profile.two_point(900, 1000)),
+                                TerminatorSector(Profile.two_point(1200, 1500)), .3)
+    fit = CombinedRetriever.get_default_fit_info(
+        R_sun, M_jup, R_jup, transit_terminator=model)
+    names = ["sector1.T_top", "sector1.T_bottom", "sector2.T_top", "sector2.T_bottom"]
+    for name in names:
+        fit.add_uniform_fit_param(name, 300, 3000)
+    row = [600, 1800, 1600, 800]
+    # Sector 1 is colder at MIN_P but hotter over the probed pressures.
+    rebuilt = model.from_params(fit._interpret_param_array(row))
+    assert rebuilt.cold.profile.profile_params == dict(T_top=1600, T_bottom=800)
+    assert rebuilt.hot.profile.profile_params == dict(T_top=600, T_bottom=1800)
+    assert rebuilt.cold_fraction == .7
+    labels, samples = label_by_temperature(fit, [row])
+    assert labels == ["cold.T_top", "cold.T_bottom", "hot.T_top", "hot.T_bottom"]
+    np.testing.assert_array_equal(samples[0], [1600, 800, 600, 1800])
+
+
 if __name__ == "__main__":
     unittest.main()

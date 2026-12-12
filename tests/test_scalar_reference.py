@@ -18,9 +18,19 @@ def test_scalar_reference():
     profile = Profile.isothermal(1200.)
     limbs = TwoSectorTerminator(TerminatorSector(profile),
                                 TerminatorSector(Profile.isothermal(1500.)), 0.4)
+    free_limbs = TwoSectorTerminator(TerminatorSector(Profile.two_point(800., 950.)),
+                                      TerminatorSector(Profile.two_point(1200., 1500.)))
     cases = [
         ({}, profile, {}),
+        (dict(transit_profile_type="two_point", T_top_transit=900.,
+              T_bottom_transit=1400.), Profile.two_point(900., 1400.), {}),
+        (dict(transit_profile_type="two_point", T_top=900., T_bottom=1400.,
+              fit_vmr=True, logZ=None, CO_ratio=None), Profile.two_point(900., 1400.),
+         dict(logZ=None, CO_ratio=None, gases=["H2O", "H2-He"], vmrs=[.001, .999])),
         (dict(transit_terminator=limbs), limbs, {}),
+        (dict(transit_terminator=free_limbs, fit_vmr=True, logZ=None, CO_ratio=None),
+         free_limbs, dict(logZ=None, CO_ratio=None, gases=["H2O", "H2-He"],
+                          vmrs=[.001, .999])),
         (dict(log_CS2=-5.), profile, dict(gases=["CS2"], vmrs=[1e-5])),
         (dict(fit_vmr=True, logZ=None, CO_ratio=None), profile,
          dict(logZ=None, CO_ratio=None, gases=["H2O", "H2-He"], vmrs=[.001, .999])),

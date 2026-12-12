@@ -899,7 +899,7 @@ class CombinedRetriever:
             Same as above, but for eclipse depths.  A name may appear in
             both transit_offsets and eclipse_offsets to share one offset.
         profile_type : string
-            "isothermal", "parametric" (Madhusudhan & Seager 2009),
+            "isothermal", "two_point", "parametric" (Madhusudhan & Seager 2009),
             "radiative_solution" (Line et al 2013), or "guillot" (Guillot
             2010) T/P profile parameterizations.  This profile applies to the dayside, and is
             used for eclipse depths.
@@ -930,7 +930,8 @@ class CombinedRetriever:
             T_int are taken from the template; any of these also passed here
             must agree with it.
         profile_kwargs : kwargs
-            T/P profile arguments.  For "isothermal": T.  For "parametric":
+            For "two_point", provide T_top at MIN_P and T_bottom at 1 bar.
+            For "isothermal": T.  For "parametric":
             T0, log_P1, alpha1, alpha2, log_P3, T3.  For "radiative_solution":
             T_star, Rs, a, Mp, Rp, beta, log_k_th, log_gamma, log_gamma2,
             alpha, and T_int (optional).  We recommend that T_star, Rs, a, and

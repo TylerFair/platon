@@ -52,10 +52,10 @@ class TwoSectorTerminator:
 
         kind = self.cold.profile.profile_type
         if kind != self.hot.profile.profile_type or \
-           kind not in ("isothermal", "guillot"):
+           kind not in ("isothermal", "guillot", "two_point"):
             raise ValueError(
-                "cold and hot profiles must use the same isothermal or "
-                "Guillot parameterization")
+                "cold and hot profiles must use the same isothermal, "
+                "Guillot or two-point parameterization")
 
         if sector_temperature(self.cold.profile) > sector_temperature(self.hot.profile):
             raise ValueError("cold profile must not be hotter than hot profile")
@@ -87,6 +87,9 @@ class TwoSectorTerminator:
             values[f"{label}.scatt_slope"] = sector.scattering_slope
             if self.profile_type == "isothermal":
                 values[f"{label}.T"] = sector.profile.profile_params["T"]
+            elif self.profile_type == "two_point":
+                for name in ("T_top", "T_bottom"):
+                    values[f"{label}.{name}"] = sector.profile.profile_params[name]
             else:
                 values[f"{label}.beta"] = \
                     sector.profile.profile_params["beta"]
@@ -107,6 +110,9 @@ class TwoSectorTerminator:
         for label in ("sector1", "sector2"):
             if self.profile_type == "isothermal":
                 profile = Profile.isothermal(params[f"{label}.T"])
+            elif self.profile_type == "two_point":
+                profile = Profile.two_point(params[f"{label}.T_top"],
+                                            params[f"{label}.T_bottom"])
             else:
                 profile = Profile.guillot(
                     params["T_star"], params["Rs"], params["a"],
