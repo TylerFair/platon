@@ -34,6 +34,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+sbi = ["jax>=0.6.2", "equinox>=0.13", "optax>=0.2.4"]
 timing = ["batman-package>=2.5"]
 
 [project.urls]
