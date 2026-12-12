@@ -5,6 +5,9 @@ Install ``platon[sbi]`` and prepare the same bins, depths, uncertainties,
 throughputs and FitInfo as for Nautilus. Start with
 ``examples/sbi_single_planet.ipynb``. The three synthetic bins demonstrate
 the interface with a small budget and deliberately relaxed checks.
+``examples/sbi_free_two_point.ipynb`` retrieves a synthetic two-limb spectrum
+with shared free volume mixing ratios (H\ :sub:`2`-He filler), a two-point
+profile per limb and H\ :sup:`-` absorption off.
 
 .. code-block:: python
 
@@ -40,6 +43,10 @@ final thresholds to its size so that a pilot pass predicts a final pass:
 the ESS floor by ``pilot_draws / draws`` and the agreement tolerances by
 ``sqrt(draws / pilot_draws)`` (``report["pilot_criteria"]``). Only the
 final check decides the result.
+Each training step uses a batch of 128 simulations. The defaults pass about
+30 times over the training set. Keep ``steps`` in proportion when changing
+``simulations``. A flow trained for many passes over a few hundred
+simulations becomes overconfident and can be a worse proposal than the prior.
 The optional checkpoint holds the last model update and its architecture.
 Load it with ``platon.sbi.training.load(path)``. It excludes observations,
 optimizer state, frozen mixture and diagnostics.
