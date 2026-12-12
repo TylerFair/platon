@@ -150,8 +150,13 @@ free two-limb (70 bins)    9      2 of 4       1821, 1299  533.95   71 / 196 / 1
 
 ESS is per final stream (8192 draws in the single-planet notebook, 32768 in
 the free one). The single-planet example uses 8192 final draws and at most
-three rounds; the free example uses the defaults with 16384 simulations per
-round. With 4096 simulations per round (the previous default) neither example
+three rounds; the free example uses the defaults. The single-planet example
+passed in every GPU run. The free example is marginal: it passed in 4 of 5
+GPU runs at these settings and in 1 of 2 with 65536 final draws; the
+failures had one stream with ESS 870-902, just under 1000. GPU training is
+not bitwise reproducible, so the same seed can pass or fail. Its weights have
+Pareto k of 0.4-0.65, so more final draws raise the ESS less than in
+proportion. With 4096 simulations per round (the previous default) neither example
 passed. First-round flows trained on prior simulations alone gave ESS of a
 few per thousand draws; each round of simulations from the current proposal
 helped more than more simulations in the first round.
