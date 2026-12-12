@@ -20,7 +20,7 @@ from ._params import _UniformParam
 from .errors import AtmosphereError
 from ._output_writer import write_param_estimates_file
 from .TP_profile import Profile
-from .terminator import TwoSectorTerminator, label_by_temperature
+from .terminator import TwoSectorTerminator, label_by_temperature, report_time_shift_offsets
 from .retrieval_result import RetrievalResult
 
 
@@ -248,7 +248,8 @@ class CombinedRetriever:
         if marginal:
             if ret_best_fit or lnlike_per_point:
                 raise ValueError("Marginal likelihoods require joint evaluation")
-            for name in fit_info.marginal_offsets | fit_info.marginal_excesses:
+            for name in (fit_info.marginal_offsets | fit_info.marginal_excesses |
+                         fit_info.marginal_slopes):
                 params_dict[name] = 0.
         logZ = params_dict["logZ"]
         CO_ratio = params_dict["CO_ratio"]
@@ -343,8 +344,9 @@ class CombinedRetriever:
                         leading, trailing = leading / eps, trailing / eps
                     shifts = params_dict["time_shift_coefficients"] * (
                         np.sqrt(trailing) - np.sqrt(leading))
-                    blocks["time_shift"] = (shifts - params_dict["time_shifts"],
-                                            params_dict["time_shift_errors"]**2)
+                    blocks["time_shift"] = _nuisance.residual_block(
+                        "time_shift", shifts, params_dict["time_shifts"],
+                        params_dict["time_shift_errors"], params_dict)
                     transit_info["time_shifts"] = shifts
 
             if measured_eclipse_depths is not None:
@@ -500,13 +502,15 @@ class CombinedRetriever:
         # Two-sector parameters are reported as cold/hot by temperature
         labels, labelled = label_by_temperature(
             fit_info, np.vstack([equal_samples, best_params_arr]))
+        labels, labelled = report_time_shift_offsets(fit_info, labels, labelled)
         divisors, new_labels = self._get_divisors_labels(
             np.median(labelled[:-1], axis=0), labels)
         write_param_estimates_file(
             labelled[:-1] / divisors,
             labelled[-1] / divisors,
             np.max(ln_probs),
-            new_labels)
+            new_labels, **({"best_fit_nuisance": "successive conditional medians"}
+                           if sampled_fit_info is not fit_info else {}))
 
         best_fit_transit_depths, best_fit_transit_info, best_fit_eclipse_depths, \
             best_fit_eclipse_info, _ = ln_like(best_params_arr, ret_best_fit=True)
@@ -518,7 +522,7 @@ class CombinedRetriever:
         retrieval_result.equal_samples = equal_samples
         if sampled_fit_info is not fit_info:
             retrieval_result.sampled_fit_info = sampled_fit_info
-            retrieval_result.best_fit_nuisance = "conditional medians"
+            retrieval_result.best_fit_nuisance = "successive conditional medians"
         self._add_random_samples(
             retrieval_result, ln_like, equal_samples[:num_final_samples])
         return retrieval_result
@@ -878,7 +882,9 @@ class CombinedRetriever:
                              transit_visits=None,
                              transit_error_excesses=None, eclipse_error_excesses=None,
                              time_shifts=None, time_shift_errors=None,
-                             time_shift_coefficients=None,
+                             time_shift_coefficients=None, time_shift_offsets=None,
+                             time_shift_error_excesses=None, time_shift_slopes=None,
+                             time_shift_slope_basis=None,
                              **profile_kwargs):
         '''Get a :class:`.FitInfo` object filled with best guess values.  A few
         parameters are required, but others can be set to default values if you
@@ -1005,6 +1011,14 @@ class CombinedRetriever:
                                  "time_shift_coefficients of equal length")
         elif time_shift_errors is not None or time_shift_coefficients is not None:
             raise ValueError("Timing errors and coefficients require time_shifts")
+        if time_shift_offsets or time_shift_error_excesses or time_shift_slopes:
+            if time_shifts is None:
+                raise ValueError("Timing nuisances require time_shifts")
+        if time_shift_slopes:
+            time_shift_slope_basis = np.asarray(time_shift_slope_basis, float)
+            if (time_shift_slope_basis.shape != time_shifts.shape or
+                    not np.isfinite(time_shift_slope_basis).all()):
+                raise ValueError("Provide a finite time_shift_slope_basis per bin")
         all_variables = locals().copy()
         del all_variables["profile_kwargs"]
         all_variables.update(profile_kwargs)
@@ -1027,5 +1041,8 @@ class CombinedRetriever:
                 all_variables["{}.{}".format(visit, name)] = None
 
         _nuisance.register_ranges(all_variables)
+        for ranges in (time_shift_offsets, time_shift_error_excesses, time_shift_slopes):
+            if ranges and any(end > len(time_shifts) for _, end in ranges.values()):
+                raise ValueError("Timing range exceeds time_shifts length")
         fit_info = FitInfo(all_variables)
         return fit_info

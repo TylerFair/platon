@@ -5,7 +5,7 @@ import dynesty
 from .constants import METRES_TO_UM, BAR_TO_PASCALS
 from .retrieval_result import RetrievalResult
 from .TP_profile import Profile
-from .terminator import label_by_temperature
+from .terminator import label_by_temperature, report_time_shift_offsets
 
 default_style = ['default',
     {   'font.size': 12,
@@ -204,6 +204,7 @@ class Plotter:
 
         # Two-sector parameters are shown as cold/hot by temperature
         labels, samples = label_by_temperature(retrieval_result.fit_info, samples)
+        labels, samples = report_time_shift_offsets(retrieval_result.fit_info, labels, samples)
         corner_args = dict(range=[0.99] * samples.shape[1], show_titles=True,
                            labels=labels)
         corner_args.update(args)

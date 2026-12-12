@@ -11,18 +11,22 @@ from ._params import _GaussianParam, _UniformParam
 def register_ranges(params):
     """Allow a name across datasets only for the same type of nuisance."""
     registered = {}
-    for kind in ("transit", "eclipse"):
-        for field in ("offsets", "error_excesses"):
+    for kind in ("transit", "eclipse", "time_shift"):
+        fields = ["offsets", "error_excesses"]
+        if kind == "time_shift":
+            fields.append("slopes")
+        for field in fields:
             ranges = params[kind + "_" + field] or {}
             for name, bounds in ranges.items():
-                if name in params and registered.get(name) != field:
+                identity = ("time" if kind == "time_shift" else "depth", field)
+                if name in params and registered.get(name) != identity:
                     raise ValueError(f"{name} conflicts with an existing parameter")
                 if (np.shape(bounds) != (2,) or
                         not all(isinstance(i, (int, np.integer)) for i in bounds)
                         or not 0 <= bounds[0] < bounds[1]):
                     raise ValueError(f"Range for {name} must have integer 0 <= start < end")
                 params[name] = 0
-                registered[name] = field
+                registered[name] = identity
             ordered = sorted(ranges.values(), key=lambda pair: pair[0])
             if any(left[1] > right[0] for left, right in zip(ordered, ordered[1:])):
                 raise ValueError(f"{kind} {field} overlap")
@@ -30,7 +34,12 @@ def register_ranges(params):
 
 def residual_block(kind, model, data, errors, params):
     """Apply offsets to model in place and return residuals and variances."""
-    variance = np.asarray(errors)**2 + params["error_excess"]**2
+    variance = np.asarray(errors)**2
+    if kind == "time_shift":
+        for name, (start, end) in (params.get("time_shift_slopes") or {}).items():
+            model[start:end] += params[name] * params["time_shift_slope_basis"][start:end]
+    else:
+        variance = variance + params["error_excess"]**2
     for field in ("offsets", "error_excesses"):
         for name, (start, end) in (params.get(kind + "_" + field) or {}).items():
             if end > len(data):
@@ -67,6 +76,10 @@ def offset_integral(residual, variance, prior):
     # Centre first to avoid subtracting two large chi-squares.
     centered = residual + np.expand_dims(mean, -1)
     log_l = pointwise(centered, variance).sum(axis=-1) + .5 * np.log(2*np.pi*var)
+    return _apply_offset_prior(log_l, mean, var, prior)
+
+
+def _apply_offset_prior(log_l, mean, var, prior):
     if isinstance(prior, _GaussianParam):
         total = var + prior.std**2
         log_l += pointwise(mean - prior.best_guess, total)
@@ -83,7 +96,33 @@ def offset_integral(residual, variance, prior):
     return log_l, mean, np.sqrt(var)
 
 
-def group_rows(blocks, params, offsets, excesses=()):
+def _tilted(residual, variance, basis, slope, offset):
+    """Integrate N(slope.mean, slope.std²) by a rank-one covariance update.
+
+    After whitening diagonal errors the added covariance is u u^T.
+    Apply (I + u u^T)^(-1/2) to both the residual and offset column.
+    """
+    w = 1 / np.sqrt(variance)
+    u = basis * slope.std * w
+    root = np.sqrt(1 + (u*u).sum(axis=-1, keepdims=True))
+
+    def whiten(x):
+        y = x * w
+        return y - u * ((u*y).sum(axis=-1, keepdims=True) / (root * (root + 1)))
+
+    r = whiten(residual + slope.best_guess * basis)
+    log_l = -.5 * np.log(2*np.pi*variance).sum(axis=-1) - np.log(root[..., 0])
+    if offset is None:
+        return log_l - .5*(r*r).sum(axis=-1), None, None
+    column = whiten(1.)
+    var = 1 / (column*column).sum(axis=-1)
+    mean = -var * (column*r).sum(axis=-1)
+    centered = r + mean[..., None]*column
+    log_l += .5 * (np.log(2*np.pi*var) - (centered**2).sum(axis=-1))
+    return _apply_offset_prior(log_l, mean, var, offset)
+
+
+def group_rows(blocks, params, offsets, excesses=(), slopes=()):
     """Pool rows by excess and offset identity, including across data kinds.
 
     A None key denotes rows without that type of integrated nuisance.
@@ -103,18 +142,28 @@ def group_rows(blocks, params, offsets, excesses=()):
                 if name in names:
                     keys[start:end] = name
             labels.append(keys)
+        slope_names = np.full(len(residual), None, dtype=object)
+        if kind == "time_shift":
+            for name in slopes:
+                start, end = params["time_shift_slopes"][name]
+                slope_names[start:end] = name
+        labels.append(slope_names)
         # Split at range boundaries, then concatenate disjoint pieces sharing
         # the same nuisance. Completing the square per piece repeats the prior.
-        changes = (labels[0][1:] != labels[0][:-1]) | (labels[1][1:] != labels[1][:-1])
+        changes = np.logical_or.reduce([x[1:] != x[:-1] for x in labels])
         edges = np.r_[0, np.flatnonzero(changes) + 1, len(residual)]
         for start, end in zip(edges, edges[1:]):
             if start == end:
                 continue
-            excess, offset = (keys[start] for keys in labels)
+            excess, offset, slope = (keys[start] for keys in labels)
             if offset is not None and owners.setdefault(offset, excess) != excess:
                 raise ValueError(f"Offset {offset} couples multiple excess groups")
             group = groups.setdefault(excess, {})
-            group.setdefault(offset, []).append((residual[start:end], variance[start:end]))
+            part = (residual[start:end], variance[start:end])
+            if slope is not None:
+                offset = (offset, slope)
+                part += (params["time_shift_slope_basis"][start:end],)
+            group.setdefault(offset, []).append(part)
     return {key: {name: tuple(map(np.concatenate, zip(*parts)))
                   for name, parts in group.items()} for key, group in groups.items()}
 
@@ -123,19 +172,23 @@ def group_loglike(group, priors, excess=0.):
     """Log likelihood conditional on one excess, integrating each offset once."""
     extra = np.expand_dims(np.asarray(excess)**2, -1)
     total = 0.
-    for name, (residual, variance) in group.items():
-        if name is None:
+    for name, (residual, variance, *basis) in group.items():
+        if basis:
+            offset, slope = name
+            total += _tilted(residual, variance + extra, basis[0],
+                             priors[slope], priors.get(offset))[0]
+        elif name is None:
             total += pointwise(residual, variance + extra).sum(axis=-1)
         else:
             total += offset_integral(residual, variance + extra, priors[name])[0]
     return total
 
 
-def _owners(params, offset, excesses):
+def _owners(params, offset, excesses, field="offsets"):
     """Integrated excesses covering an offset. None means fixed variance."""
     owners = set()
-    for kind in ("transit", "eclipse"):
-        bounds = (params.get(kind + "_offsets") or {}).get(offset)
+    for kind in ("transit", "eclipse", "time_shift"):
+        bounds = (params.get(kind + "_" + field) or {}).get(offset)
         if bounds is None:
             continue
         start, end = bounds
@@ -161,34 +214,49 @@ def reduce_fit_info(fit):
     for pair in getattr(fit, "ordered_pairs", []):
         eligible.difference_update(pair)
     offsets, excesses = set(), {"error_excess"}
-    for kind in ("transit", "eclipse"):
+    for kind in ("transit", "eclipse", "time_shift"):
         offsets.update(params.get(kind + "_offsets") or {})
         excesses.update(params.get(kind + "_error_excesses") or {})
-    for name in (offsets | excesses) & eligible:
+    slopes = params.get("time_shift_slopes") or {}
+    for name in (offsets | excesses | set(slopes)) & eligible:
         prior = fit.all_params[name]
-        if isinstance(prior, _UniformParam):
+        if name in slopes and not isinstance(prior, _GaussianParam):
+            eligible.remove(name)
+        elif isinstance(prior, _UniformParam):
             if not prior.low_lim < prior.high_lim:
                 raise ValueError(f"Invalid bounds for {name}")
             if (not np.isfinite(prior.high_lim - prior.low_lim)
                     or (name in excesses and prior.low_lim < 0)):
                 eligible.remove(name)
-        elif isinstance(prior, _GaussianParam) and name in offsets:
+        elif isinstance(prior, _GaussianParam) and (name in offsets or name in slopes):
             if not np.isfinite(prior.std) or prior.std <= 0:
                 raise ValueError(f"Invalid prior width for {name}")
         else:
             eligible.remove(name)
     excesses &= eligible
-    if len(excesses) > 1:
+    time_excesses = set(params.get("time_shift_error_excesses") or {})
+    if len(excesses - time_excesses) > 1:
         excesses.discard("error_excess")
     offsets = {name for name in offsets & eligible
                if len(_owners(params, name, excesses)) <= 1}
-    if not offsets and not excesses:
+    # An offset and slope can be eliminated together on identical ranges.
+    # Retain the slope when it couples otherwise independent offset integrals.
+    def compatible(bounds):
+        a, b = bounds
+        return all(bounds == pair or b <= pair[0] or a >= pair[1]
+                   for name, pair in (params.get("time_shift_offsets") or {}).items()
+                   if name in offsets)
+
+    slopes = {name for name in set(slopes) & eligible
+              if compatible(slopes[name]) and len(_owners(params, name, excesses, "slopes")) <= 1}
+    if not offsets and not excesses and not slopes:
         return fit
     reduced = copy.deepcopy(fit)
     reduced.full_fit_info = fit
+    reduced.marginal_slopes = slopes
     reduced.marginal_offsets = offsets
     reduced.marginal_excesses = excesses
-    reduced.fit_param_names = [n for n in fit.fit_param_names if n not in offsets | excesses]
+    reduced.fit_param_names = [n for n in fit.fit_param_names if n not in offsets | excesses | slopes]
     return reduced
 
 
@@ -213,7 +281,7 @@ def integrate_excess(group, priors, name, panel_width=.5):
     """
     prior = priors[name]
     low, high = prior.low_lim, prior.high_lim
-    scale = np.hypot(low, np.sqrt(min(v.min() for _, v in group.values())))
+    scale = np.hypot(low, np.sqrt(min(block[1].min() for block in group.values())))
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("Excess integration requires positive finite errors")
     limit = np.log1p((high - low) / scale)
@@ -241,7 +309,8 @@ def integrate_excess(group, priors, name, panel_width=.5):
 
 def marginal_loglike(blocks, params, fit):
     """Log likelihood and conditional data for each independent integral."""
-    groups = group_rows(blocks, params, fit.marginal_offsets, fit.marginal_excesses)
+    groups = group_rows(blocks, params, fit.marginal_offsets, fit.marginal_excesses,
+                        fit.marginal_slopes)
     total, conditionals = 0., {}
     for name, group in groups.items():
         if name is None:
@@ -287,20 +356,36 @@ def conditional_draws(fit, conditionals, size, median=False):
         if name is not None:
             excess = _excess_quantiles(group, fit.all_params, name, panels, quantiles())
             result[name] = excess
-        for offset, (residual, variance) in group.items():
-            if offset is None:
+        for key, (residual, variance, *basis) in group.items():
+            if key is None:
                 continue
-            prior = fit.all_params[offset]
-            _, mean, std = offset_integral(residual, variance + excess[:, None]**2, prior)
-            if isinstance(prior, _GaussianParam):
-                values = mean if median else np.random.normal(mean, std)
+            variance = variance + excess[:, None]**2
+            if basis:
+                offset, slope = key
+                prior = fit.all_params[slope]
+                _, mean, std = _tilted(residual, variance, basis[0], prior,
+                                       fit.all_params.get(offset))
             else:
-                values = truncnorm.ppf(quantiles(), (prior.low_lim - mean)/std,
-                                       (prior.high_lim - mean)/std, loc=mean, scale=std)
-                values = np.clip(values, np.nextafter(prior.low_lim, prior.high_lim),
-                                 np.nextafter(prior.high_lim, prior.low_lim))
-            result[offset] = values
+                offset = key
+                _, mean, std = offset_integral(residual, variance, fit.all_params[offset])
+            if offset is not None:
+                result[offset] = _draw_offset(fit.all_params[offset], mean, std, quantiles, median)
+            if basis:
+                # Draw the slope conditional on the same excess and offset.
+                r = residual + result.get(offset, np.zeros(size))[:, None]
+                var = 1/(prior.std**-2 + (basis[0]**2/variance).sum(axis=-1))
+                mu = var*(prior.best_guess/prior.std**2 - (basis[0]*r/variance).sum(axis=-1))
+                result[slope] = mu if median else np.random.normal(mu, np.sqrt(var))
     return result
+
+
+def _draw_offset(prior, mean, std, quantiles, median):
+    if isinstance(prior, _GaussianParam):
+        return mean if median else np.random.normal(mean, std)
+    values = truncnorm.ppf(quantiles(), (prior.low_lim - mean)/std,
+                           (prior.high_lim - mean)/std, loc=mean, scale=std)
+    return np.clip(values, np.nextafter(prior.low_lim, prior.high_lim),
+                   np.nextafter(prior.high_lim, prior.low_lim))
 
 
 def reconstruct(rows, fit, ln_like, median=False):

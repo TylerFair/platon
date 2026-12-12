@@ -248,3 +248,23 @@ out of each limb before computing its timing signal. Instrument offsets
 do not enter the radii. PLATON assumes independent Gaussian depth and
 timing errors. This is an approximation when both were estimated from
 the same light curve. Check their covariance before using this likelihood.
+
+Timing nuisance parameters
+--------------------------
+
+Use ``time_shift_offsets``, ``time_shift_error_excesses`` and
+``time_shift_slopes`` to map distinct parameter names to half-open bin ranges.
+Offsets and extra scatter are in seconds. A slope multiplies the supplied
+``time_shift_slope_basis`` array, for example log wavelength relative to a
+pivot. Use a physically justified Gaussian slope prior to avoid absorbing
+the limb signal. Global depth error excess never applies to timing.
+
+With ``marginalize_nuisance=True``, Gaussian slopes can be integrated alone
+or jointly with a matching offset. Slopes crossing integrated noise groups
+or overlapping a different integrated offset range stay sampled.
+Summary tables and corner plots report the reference offset as ``t0_grey``
+and the others relative to it. The reference is the unique visit containing
+depths without an offset, or the first fitted visit if ambiguous. Stored
+samples retain the original offsets. For a marginal fit,
+``best_fit_nuisance`` marks successive conditional medians at the best
+marginal sample. This estimate is not a joint MAP.
