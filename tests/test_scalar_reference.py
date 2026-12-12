@@ -77,3 +77,20 @@ def test_integrated_offset_on_real_spectrum():
         expected = multivariate_normal.logpdf(data, mean=model, cov=np.diag(errors**2)+4e-8)
         actual = retriever._ln_like([t], calc, None, reduced, data, errors, None, None)
         np.testing.assert_allclose(actual, expected, atol=1e-9, rtol=1e-9)
+
+
+def test_retrieval_h_minus_switch():
+    calc = TransitDepthCalculator(include_opacities=["H2O"], downsample=100)
+    calc.change_wavelength_bins(np.array([[.65, .9], [1.3, 1.6]]) * 1e-6)
+    retriever = CombinedRetriever()
+    models = []
+    for enabled in [True, False]:
+        fit = retriever.get_default_fit_info(R_sun, M_jup, R_jup, T=2800.,
+                                             add_H_minus_absorption=enabled)
+        expected = calc.compute_depths(Profile.isothermal(2800.), R_sun, M_jup, R_jup,
+                                       add_H_minus_absorption=enabled)[1]
+        scores = retriever._ln_like([], calc, None, fit, np.zeros(2), np.ones(2),
+                                    None, None, lnlike_per_point=True)
+        np.testing.assert_allclose(scores, norm.logpdf(expected), rtol=1e-12)
+        models.append(expected)
+    assert not np.array_equal(*models)

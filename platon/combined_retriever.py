@@ -308,6 +308,7 @@ class CombinedRetriever:
             number_density=10.0**params_dict["log_number_density"],
             part_size=10.**params_dict["log_part_size"], ri=ri,
             P_quench=10.**params_dict["log_P_quench"],
+            add_H_minus_absorption=params_dict.get("add_H_minus_absorption", True),
             full_output=ret_best_fit, zero_opacities=zero_opacities)
         blocks = {}
         transit_depths = transit_info = eclipse_depths = eclipse_info = None
@@ -885,7 +886,7 @@ class CombinedRetriever:
                              time_shift_coefficients=None, time_shift_offsets=None,
                              time_shift_error_excesses=None, time_shift_slopes=None,
                              time_shift_slope_basis=None,
-                             **profile_kwargs):
+                             add_H_minus_absorption=True, **profile_kwargs):
         '''Get a :class:`.FitInfo` object filled with best guess values.  A few
         parameters are required, but others can be set to default values if you
         do not want to specify them.  All parameters are in SI.  For 
@@ -925,6 +926,9 @@ class CombinedRetriever:
             excluding end. Each excess adds in quadrature to the measurement
             errors and global error_excess. Use the same name for a shared
             excess across transit and eclipse. Each defaults to zero.
+        add_H_minus_absorption : bool, optional
+            Enable H-minus absorption in both transit and eclipse calculations
+            when atomic hydrogen and electrons are present (default True).
         time_shifts, time_shift_errors, time_shift_coefficients : arrays, optional
             One measured shift (seconds), standard error (seconds) and
             calibrated response (seconds per unit radius ratio difference)
