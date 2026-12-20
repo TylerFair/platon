@@ -24,14 +24,14 @@ def _default_pressures():
     return layer_pressures()
 
 
-# Two-point profile: T_top at the top of the model atmosphere (MIN_P = 1e-4 Pa = 1e-9 bar), T_bottom at 1 bar (1e5 Pa),
-# linear in log10 P between, isothermal below 1 bar
+# Two-point profile: T_top at and above MIN_P (1e-4 Pa = 1e-9 bar, the default grid's top; isothermal above it on
+# grids that extend higher), T_bottom at and below 1 bar (1e5 Pa), linear in log10 P between
 TWO_POINT_LOG_P_TOP = np.log10(MIN_P)
 TWO_POINT_LOG_P_BOTTOM = 5.0
 
 
 def two_point_temperatures(pressures, T_top, T_bottom):
-    """T_bottom at and below P_bottom (1 bar), T_top at P_top (MIN_P, the model top), linear in log10 P between.  Broadcasts over leading
+    """T_bottom at and below P_bottom (1 bar), T_top at and above P_top (MIN_P = 1e-4 Pa), linear in log10 P between.  Broadcasts over leading
     axes of T_top / T_bottom (one shared expression for the scalar and batched paths)."""
     f = np.clip((TWO_POINT_LOG_P_BOTTOM - np.log10(pressures)) / (TWO_POINT_LOG_P_BOTTOM - TWO_POINT_LOG_P_TOP), 0.0, 1.0)
     T_top = np.asarray(T_top, dtype=np.float64)[..., None]
@@ -78,10 +78,19 @@ class Profile:
     def resampled(self, pressures):
         """This profile on another pressure grid: the parameterized profiles
         are re-evaluated at the new pressures (their functions of P do not
-        depend on the grid), and from_arrays profiles are interpolated
-        linearly in log P (constant beyond their ends).  Returns self on the
-        same grid, and for Profile(pressures, temperatures), which is always
-        used as given."""
+        depend on the grid), and from_arrays profiles are re-interpolated
+        from the arrays given, linearly in log P (constant beyond their
+        ends).  Returns self on the same grid, and for
+        Profile(pressures, temperatures), which is always used as given.
+
+        Above the default grid's top (MIN_P = 1e-4 Pa) every family is
+        isothermal, or (Guillot, radiative_solution) follows its own
+        optically thin limit, which it has already reached there: a grid
+        that extends higher only adds absorbing path at the top
+        temperature.  isothermal and two_point are constant there by
+        construction, parametric is held at its MIN_P temperature (its
+        upper layer is anchored at P0 = MIN_P), and from_arrays is constant
+        above the highest pressure point given."""
         pressures = np.asarray(pressures, dtype=np.float64)
         if self.profile_type is None or (
                 pressures.shape == self.pressures.shape and
@@ -94,6 +103,9 @@ class Profile:
             "guillot": lambda: Profile.guillot(**params),
             "radiative_solution": lambda: Profile.radiative_solution(**params),
             "two_point": lambda: Profile.two_point(**params)}
+        if "P_profile" in params:
+            builders["arrays"] = lambda: Profile.from_arrays(
+                params["P_profile"], params["T_profile"])
         if self.profile_type in builders:
             global _GRID_OVERRIDE
             saved, _GRID_OVERRIDE = _GRID_OVERRIDE, pressures
@@ -146,19 +158,21 @@ class Profile:
 
     @classmethod
     def from_arrays(cls, P_profile, T_profile):
-        """Interpolates the given profile (in log P) onto the default pressure
-        grid.  To use the arrays as-is, call Profile(pressures, temperatures)
-        instead."""
-        P_profile = np.asarray(P_profile)
-        T_profile = np.asarray(T_profile)
+        """Interpolates the given profile (in log P; constant beyond its
+        ends) onto the default pressure grid; a calculator on other layers
+        re-interpolates it from these arrays.  To use the arrays as-is,
+        call Profile(pressures, temperatures) instead."""
+        P_profile = np.array(P_profile, dtype=np.float64)
+        T_profile = np.array(T_profile, dtype=np.float64)
         temperatures = np.interp(np.log10(_default_pressures()),
                                  np.log10(P_profile), T_profile)
-        return cls._parameterized(temperatures, "arrays", {})
+        return cls._parameterized(temperatures, "arrays", dict(
+            P_profile=P_profile, T_profile=T_profile))
 
     @classmethod
     def two_point(cls, T_top, T_bottom):
-        """T_top at the top of the model atmosphere (MIN_P = 1e-9 bar), T_bottom at 1 bar, linear in log P between;
-        isothermal below 1 bar."""
+        """T_top at and above MIN_P (1e-4 Pa = 1e-9 bar, the default grid's top), T_bottom at and below 1 bar, linear in
+        log P between."""
         temperatures = two_point_temperatures(_default_pressures(), T_top, T_bottom)
         return cls._parameterized(temperatures, "two_point", dict(T_top=T_top, T_bottom=T_bottom))
 
@@ -169,9 +183,16 @@ class Profile:
 
     @classmethod
     def parametric(cls, T0, P1, alpha1, alpha2, P3, T3):
-        '''Parametric model from https://arxiv.org/pdf/0910.1347.pdf'''
-        P = _default_pressures()
+        '''Parametric model from https://arxiv.org/pdf/0910.1347.pdf
+
+        Its upper layer is anchored at P0 = MIN_P (1e-4 Pa, the default
+        grid's top), and the paper defines it only for P >= P0.  On grids
+        that extend higher the profile is isothermal above P0, at its P0
+        temperature (T0 when P1 > P0); continuing the upper layer instead
+        would heat the gas by ln(P/P0)**2 / alpha1**2 (e.g. by 4772 K at
+        1e-7 Pa for alpha1 = 0.1).'''
         P0 = np.min(layer_pressures())   # the default top, on any grid
+        P = np.maximum(_default_pressures(), P0)
 
         ln_P2 = alpha2**2 * (T0 + np.log(P1 / P0)**2 / alpha1**2 - T3) - \
             np.log(P1)**2 + np.log(P3)**2
