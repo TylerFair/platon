@@ -4,7 +4,7 @@ from . import _forward_model as fm
 from ._forward_prep import prepare_forward_inputs, atm_info_dict
 from .errors import AtmosphereError
 from ._atmosphere_solver import AtmosphereSolver, DEFAULT_OPACITIES
-from .TP_profile import Profile
+from .TP_profile import Profile, layer_pressures
 from .terminator import TwoSectorTerminator
 
 # NOTE -- DELIBERATE CHANGE FROM PLATON'S DEFAULT (2026-10-25): transit depths
@@ -15,15 +15,35 @@ from .terminator import TwoSectorTerminator
 # is still rejected.  See TransitDepthCalculator._clamp_unprobed.
 DEEP_CLAMP_PRESSURE = 1e6  # Pa (10 bar)
 
+# NOTE -- DEFAULT CHANGE (2026-12-19, agent Q; see
+# /project/ekempton/tfairnington/zero_amort_p/PLATON_FORWARD_MODEL_CHANGE.md):
+# transit depths use the second-order layer quadrature (continuous in the
+# cloud-deck pressure) on 125 log-uniform layers from 1e-7 Pa (was 1e-4 Pa) to
+# 1e8 Pa, the old layer density.  PLATON's previous scheme (first-order sums,
+# node-truncated cloud deck, the profile's own 100 layers from 1e-4 Pa) is
+# TransitDepthCalculator(**LEGACY_TRANSIT), or the same three attributes on
+# CombinedRetriever.
+DEFAULT_TRANSIT = dict(transit_quadrature="second_order", num_layers=125,
+                       min_pressure=1e-7)
+LEGACY_TRANSIT = dict(transit_quadrature="first_order", num_layers=None,
+                      min_pressure=None)
+
 
 class TransitDepthCalculator:
-    # The instance's, from __init__; this for calculators pickled before it existed
+    # The instance's, from __init__; these for calculators pickled before they
+    # existed (which computed the legacy transit)
     add_H_minus_absorption = False
+    transit_quadrature = LEGACY_TRANSIT["transit_quadrature"]
+    num_layers = LEGACY_TRANSIT["num_layers"]
+    min_pressure = LEGACY_TRANSIT["min_pressure"]
 
     def __init__(self, include_condensation=True, ref_pressure=1e5,
                  include_opacities=DEFAULT_OPACITIES,
                  downsample=1, stellar_grid=None, logg_star=4.5, feh_star=0.,
-                 add_H_minus_absorption=False):
+                 add_H_minus_absorption=False,
+                 transit_quadrature=DEFAULT_TRANSIT["transit_quadrature"],
+                 num_layers=DEFAULT_TRANSIT["num_layers"],
+                 min_pressure=DEFAULT_TRANSIT["min_pressure"]):
         '''
         All physical parameters are in SI.
 
@@ -44,11 +64,42 @@ class TransitDepthCalculator:
             The default of `compute_depths`' add_H_minus_absorption, so that a
             retrieval (which never passes it) can include H- bound-free and
             free-free absorption, e.g. for ultra-hot planets.
+        transit_quadrature : str, optional
+            "second_order" (default): trapezoid area with a partial shell at
+            the deck (continuous and differentiable in cloudtop_pressure) and
+            Gauss-Legendre slant optical depths with kappa / P interpolated
+            within shells; see _forward_model._second_order_*.  Or
+            "first_order", PLATON's scheme before 2026-12-19: each shell's
+            absorption taken at its lower edge, and a cloud deck that enters
+            only through which layers lie above it, so depths are a staircase
+            in the deck pressure.
+        num_layers, min_pressure : optional
+            Evaluate T/P profiles on num_layers (default 125) log-uniform
+            layers from min_pressure (default 1e-7 Pa) to 1e8 Pa instead of
+            the profile's own grid: parameterized profiles are re-evaluated
+            there, from_arrays ones interpolated in log P; a
+            Profile(pressures, temperatures) is always used as given.  Opacities and equilibrium
+            abundances above 1e-4 Pa (the top of their grids) take their
+            1e-4 Pa values.  None for both uses profiles as given (100
+            layers from 1e-4 Pa for the built-in ones).  The pre-2026-12-19
+            transit is **LEGACY_TRANSIT (first_order, None, None).
         '''
+        if transit_quadrature not in ("first_order", "second_order"):
+            raise ValueError("transit_quadrature must be 'first_order' or 'second_order'")
+        self.transit_quadrature = transit_quadrature
+        self.num_layers = None if num_layers is None else int(num_layers)
+        self.min_pressure = None if min_pressure is None else float(min_pressure)
         self.add_H_minus_absorption = bool(add_H_minus_absorption)
         self.atm = AtmosphereSolver(include_condensation, ref_pressure,
                                     include_opacities, downsample,
                                     stellar_grid, logg_star, feh_star)
+
+    def layer_pressures(self):
+        """The calculator's own layer pressures, or None to use each
+        profile's (num_layers and min_pressure both None)."""
+        if self.num_layers is None and self.min_pressure is None:
+            return None
+        return layer_pressures(self.num_layers, self.min_pressure)
 
     def change_wavelength_bins(self, bins, throughputs=None):
         """Specify wavelength bins, instead of using the full wavelength grid
@@ -343,6 +394,9 @@ class TransitDepthCalculator:
                             "platon.TP_profile or a TwoSectorTerminator")
         if cloud_fraction < 0 or cloud_fraction > 1:
             raise ValueError("cloud_fraction must be between 0 and 1")
+        grid = self.layer_pressures()
+        if grid is not None:
+            t_p_profile = t_p_profile.resampled(grid)
         P_profile = np.asarray(t_p_profile.pressures, dtype=np.float64)
         T_profile = self._clamp_unprobed(
             t_p_profile.temperatures, P_profile, P_quench)
@@ -368,7 +422,8 @@ class TransitDepthCalculator:
             min_abundance=min_abundance, min_cross_sec=min_cross_sec,
             zero_opacities=zero_opacities,
             stellar_blackbody=stellar_blackbody,
-            bot_pressure=cloudtop_pressure)
+            bot_pressure=cloudtop_pressure,
+            transit_quadrature=self.transit_quadrature)
         if cloud_fraction < 1:
             # Clear terminator: no cloud deck, parametric haze, or Mie
             # scattering; Rayleigh scattering remains

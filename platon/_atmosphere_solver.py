@@ -288,6 +288,19 @@ def _get_log_abund_grid(include_condensation, abundance_getter, master_index):
     return padded
 
 
+
+def partial_shell_mask(P_profile, bot_pressure):
+    """(..., N-1) shell masks of the second-order transit quadrature: 1 above
+    the deck, 0 below, and for the shell containing the deck the fraction of
+    it (in ln P) above.  P_profile (N,) increasing; bot_pressure broadcasts
+    over leading axes (np.inf: no deck)."""
+    P_profile = np.asarray(P_profile, dtype=np.float64)
+    bot = np.asarray(bot_pressure, dtype=np.float64)[..., None]
+    ln_P = np.log(P_profile)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        frac = (np.log(bot) - ln_P[:-1]) / np.diff(ln_P)
+    return np.clip(np.nan_to_num(frac, posinf=1.0, neginf=0.0), 0.0, 1.0)
+
 class AtmosphereSolver:
     def __init__(self, include_condensation=True, ref_pressure=1e5,
                  include_opacities=DEFAULT_OPACITIES, downsample=1,
@@ -514,13 +527,17 @@ class AtmosphereSolver:
     # ------------------------------------------------------------------
     # Host-side helpers
     # ------------------------------------------------------------------
-    def get_above_info(self, P_profile, bot_pressure):
-        """Node/shell masks for the region above the cloud deck / surface."""
+    def get_above_info(self, P_profile, bot_pressure, partial_shell=False):
+        """Node/shell masks for the region above the cloud deck / surface.
+        With partial_shell (second-order transits), the shell containing the
+        deck gets the fraction of it, in ln P, above the deck."""
         above_nodes = np.asarray(P_profile) < bot_pressure
         if not above_nodes.any():
             raise AtmosphereError("Entire atmosphere is below the clouds")
         n_above = int(above_nodes.sum())
         shell_mask = above_nodes[1:].astype(np.float32)
+        if partial_shell:
+            shell_mask[...] = partial_shell_mask(P_profile, bot_pressure)
         return n_above, shell_mask
 
     def get_mie_ref_pressure(self, P_profile, bot_pressure):

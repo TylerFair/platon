@@ -113,6 +113,9 @@ class ForwardConfig(NamedTuple):
     has_surface: bool = False
     surface_temp_given: bool = False
     has_het2: bool = False  # second heterogeneity (T_het2, het2_cov_frac)
+    # Transit layer quadrature: 'first_order' (PLATON's one-sided sums and
+    # node-truncated cloud deck) or 'second_order' (_second_order_* below)
+    transit_quadrature: str = "first_order"
 
 
 class ForwardInputs(NamedTuple):
@@ -138,6 +141,8 @@ class UnpackedInputs(NamedTuple):
     T_profile: Any          # (N,)
     P_profile: Any          # (N,)
     shell_mask: Any         # (N-1,) 1.0 where the shell is above cloud/surface
+                            # (second_order transits: the fraction, in ln P,
+                            # of the shell containing the deck above it)
     opac_mask: Any          # (S,)
     vmrs: Any = None
     custom_log_abund: Any = None
@@ -531,28 +536,128 @@ def _get_dl(radii):
     return lengths[:-1] - lengths[1:]
 
 
+# Second-order transit quadrature (ForwardConfig.transit_quadrature).
+#
+# The first-order scheme in _transit_core takes each shell's absorption at
+# its lower edge (a one-sided Riemann sum in impact parameter, O(dr)), splits
+# the tangent shell's path 1/2 : 1/2, and lets the cloud deck in only through
+# which nodes lie above it, so the depth is a staircase in the deck pressure.
+# Here instead:
+# (i) area: trapezoid rule in b on every shell; in the top shell A(b) rises
+#     from A(r_0) = 0 like the chord length sqrt(r_0 - b), so its weight is
+#     2/3 r_1 dr_0 (exact for an optically thin top).  A shell partly above
+#     the deck (0 < m_j < 1, m_j its ln P fraction above the deck) is
+#     integrated from the deck radius r_c = r_j - m_j dr_j to r_j, with A(r_c)
+#     interpolated linearly: continuous and differentiable in the deck.
+# (ii) slant optical depth: inside shell k, kappa / P^alpha is linear in
+#     u = (1/r - 1/r_k) / (1/r_{k+1} - 1/r_k), and ln P is linear in 1/r (the
+#     exact pressure of the model's own hydrostatic step), integrated in
+#     s = sqrt(r^2 - b^2) (smooth through the tangent point) by n-point
+#     Gauss-Legendre per shell crossing.  alpha = 1 is exact for opacity
+#     proportional to pressure.
+# Both remain linear in the node opacities (tau = coeff @ W, depth =
+# disk + A @ w), so the per-wavelength work is unchanged; W costs
+# O(N^2 n_gauss) wavelength-independent elementwise work.
+QUAD_ALPHA = 1.0
+QUAD_N_GAUSS = 3
+
+
+def _second_order_tau_weights(radii, dr, ln_P, alpha=QUAD_ALPHA,
+                              n_gauss=QUAD_N_GAUSS):
+    """(N, N-1) W with tau[:, j] = kappa @ W[:, j] for the chord at
+    b_j = radii[j+1] (radii descending, dr = radii[:-1] - radii[1:] > 0).
+    FP32-safe: r_k - r is formed as (S_k - s)(S_k + s) / (r_k + r), never as
+    a difference of radii."""
+    x, g = np.polynomial.legendre.leggauss(int(n_gauss))
+    N = radii.shape[0]
+    b = radii[None, 1:]                                     # (1, N-1)
+    sqr = (radii[:, None] - b) * (radii[:, None] + b)       # (N, N-1)
+    pos = sqr > 0
+    S = jnp.where(pos, jnp.sqrt(jnp.where(pos, sqr, 1.0)), 0.0)
+    s_hi, s_lo = S[:-1], S[1:]                              # (N-1, N-1)
+    ds = s_hi - s_lo
+    valid = jnp.asarray(np.arange(N - 1)[:, None] <= np.arange(N - 1)[None, :])
+    rk = radii[:-1, None]
+    rk1 = radii[1:, None]
+    D = (ln_P[1:] - ln_P[:-1])[:, None]
+    scale = rk1 / dr[:, None]
+    wt = jnp.zeros_like(ds)
+    wb = jnp.zeros_like(ds)
+    for xq, gq in zip(x, g):
+        t = 0.5 * (1.0 + float(xq))
+        s = s_lo + t * ds
+        r = jnp.sqrt(s * s + b * b)
+        u = (1.0 - t) * ds * (s_hi + s) / (rk + r) * scale / r
+        u = jnp.where(valid, jnp.clip(u, 0.0, 1.0), 0.5)
+        if alpha:
+            ft = (1.0 - u) * jnp.exp(alpha * u * D)
+            fb = u * jnp.exp(-alpha * (1.0 - u) * D)
+        else:
+            ft, fb = 1.0 - u, u
+        wt = wt + float(gq) * ft
+        wb = wb + float(gq) * fb
+    # full chord: 2 * int ds = 2 * (ds / 2) * sum_q g_q f(s_q)
+    wt = jnp.where(valid, ds * wt, 0.0)
+    wb = jnp.where(valid, ds * wb, 0.0)
+    pad = jnp.zeros((1, ds.shape[1]), dtype=ds.dtype)
+    return jnp.concatenate([wt, pad]) + jnp.concatenate([pad, wb])
+
+
+def _second_order_area(radii, dr, shell_mask, floor):
+    """(r_floor, w): the deck radius and the (N-1,) weights with
+    int_{r_floor}^{r_0} A(b) b db ~= A @ w, A[:, c] = A(radii[c+1])."""
+    m = shell_mask
+    rj = radii[:-1]
+    rc = rj - m * dr
+    half = 0.5 * m * dr
+    w_top = half * (rj + (1.0 - m) * rc)       # coefficient of A(r_j)
+    w_bot = half * m * rc                      # coefficient of A(r_{j+1})
+    w_bot = w_bot.at[0].multiply(4.0 / 3.0)    # sqrt rise in the top shell
+    w = w_bot + jnp.concatenate([w_top[1:], jnp.zeros((1,), w_top.dtype)])
+    n = radii.shape[0]
+    below = jnp.minimum(floor, n - 2)
+    frac = jnp.where(floor < n - 1, m[below], 0.0)
+    r_floor = radii[floor] - frac * dr[below]
+    return r_floor, w
+
+
+def _transit_path_matrix(cfg, radii, dr, P_profile):
+    """(N, N-1) path-length matrix: tau_los = coeff @ matrix (original layer
+    order)."""
+    if cfg.transit_quadrature == "second_order":
+        return _second_order_tau_weights(radii, dr, jnp.log(P_profile))
+    # tau_los[l,j] = sum_i 0.5*(k[i]+k[i+1]) * dl[i,j]: rather than averaging
+    # the (L, N) coefficients to midpoints (an extra full-size pass), fold the
+    # averaging into the small dl matrix: sum_i k[i] * 0.5*(dl[i]+dl[i-1]).
+    dl = _get_dl(radii)                                        # (N-1, N-1)
+    pad = jnp.zeros((1, dl.shape[1]), dtype=dl.dtype)
+    return 0.5 * (jnp.concatenate([dl, pad]) +
+                  jnp.concatenate([pad, dl]))                  # (N, N-1)
+
+
+def _transit_area(cfg, radii, dr, shell_mask, floor):
+    """(r_floor, shell weights) of depth = (r_floor/Rs)^2 + 2/Rs^2 A @ w."""
+    if cfg.transit_quadrature == "second_order":
+        return _second_order_area(radii, dr, shell_mask, floor)
+    return radii[floor], shell_mask * radii[1:] * dr
+
+
 def _transit_core(cfg, data, pin):
     inp = unpack_inputs(cfg, pin)
     sc = inp.scalars
     atm = _compute_atmosphere(cfg, data, inp)
     Rs = sc[SC_RS]
 
-    # tau_los[l,j] = sum_i 0.5*(k[i]+k[i+1]) * dl[i,j]: rather than averaging
-    # the (L, N) coefficients to midpoints (an extra full-size pass), fold the
-    # averaging into the small dl matrix: sum_i k[i] * 0.5*(dl[i]+dl[i-1]).
-    # The layer sort from _opacity is likewise folded in by permuting the
-    # rows of the small matrix instead of un-permuting the coefficients
-    dl = _get_dl(atm.radii)                                    # (N-1, N-1)
-    pad = jnp.zeros((1, dl.shape[1]), dtype=dl.dtype)
-    dl_mid = 0.5 * (jnp.concatenate([dl, pad]) +
-                    jnp.concatenate([pad, dl]))                # (N, N-1)
+    # The layer sort from _opacity is folded in by permuting the rows of the
+    # small path matrix instead of un-permuting the coefficients
+    dl_mid = _transit_path_matrix(cfg, atm.radii, atm.dr, inp.P_profile)
     if atm.perm is not None:
         dl_mid = dl_mid[atm.perm]
     tau_los = atm.coeff_perm @ dl_mid                          # (L, N-1)
     absorption_fraction = -jnp.expm1(-tau_los)
 
-    shell_w = inp.shell_mask * atm.radii[1:] * atm.dr
-    r_floor = atm.radii[inp.ints[IX_FLOOR]]
+    r_floor, shell_w = _transit_area(cfg, atm.radii, atm.dr, inp.shell_mask,
+                                     inp.ints[IX_FLOOR])
     depths = (r_floor / Rs) ** 2 + \
         2.0 / Rs ** 2 * (absorption_fraction @ shell_w)
 
@@ -693,10 +798,7 @@ def _transit_depths_dual(cfg, data, pin):
         absorption_cfg, data, sc, inp, atm_abund, T_profile, P_profile)
 
     Rs = sc[SC_RS]
-    dl = _get_dl(radii)                                    # (N-1, N-1)
-    pad = jnp.zeros((1, dl.shape[1]), dtype=dl.dtype)
-    dl_mid = 0.5 * (jnp.concatenate([dl, pad]) +
-                    jnp.concatenate([pad, dl]))            # (N, N-1)
+    dl_mid = _transit_path_matrix(cfg, radii, dr, P_profile)  # (N, N-1)
     dl_mid_p = dl_mid[perm] if perm is not None else dl_mid
     tau_abs = coeff_abs @ dl_mid_p                         # (L, N-1)
 
@@ -727,8 +829,7 @@ def _transit_depths_dual(cfg, data, pin):
 
     def side_depths(tau_los, shell_mask, floor_idx):
         absorption_fraction = -jnp.expm1(-tau_los)
-        shell_w = shell_mask * radii[1:] * dr
-        r_floor = radii[floor_idx]
+        r_floor, shell_w = _transit_area(cfg, radii, dr, shell_mask, floor_idx)
         depths = (r_floor / Rs) ** 2 + \
             2.0 / Rs ** 2 * (absorption_fraction @ shell_w)
         if data.bin_idx is not None:

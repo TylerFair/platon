@@ -9,7 +9,7 @@ from dynesty import NestedSampler
 import dynesty.utils
 
 from .psis import psisloo
-from .transit_depth_calculator import TransitDepthCalculator
+from .transit_depth_calculator import TransitDepthCalculator, DEFAULT_TRANSIT
 from .eclipse_depth_calculator import EclipseDepthCalculator
 from ._atmosphere_solver import DEFAULT_OPACITIES
 from .fit_info import FitInfo
@@ -54,6 +54,15 @@ MAX_SCATT_SLOPE = 15
 
 
 class CombinedRetriever:
+    # Transit forward-model numerics, passed to TransitDepthCalculator (see
+    # its transit_quadrature, num_layers and min_pressure); set on the class
+    # or an instance before running a retrieval.  DEFAULT CHANGE 2026-12-19:
+    # second order, 125 layers from 1e-7 Pa; the previous transit is
+    # transit_depth_calculator.LEGACY_TRANSIT (first_order, None, None)
+    transit_quadrature = DEFAULT_TRANSIT["transit_quadrature"]
+    num_layers = DEFAULT_TRANSIT["num_layers"]
+    min_pressure = DEFAULT_TRANSIT["min_pressure"]
+
     def pretty_print(self, fit_info):
         if not hasattr(self, "last_ln_like"):
             return
@@ -892,6 +901,8 @@ class CombinedRetriever:
             transit_calc = TransitDepthCalculator(
                 include_condensation=include_condensation,
                 include_opacities=include_opacities,
+                transit_quadrature=self.transit_quadrature,
+                num_layers=self.num_layers, min_pressure=self.min_pressure,
                 **fit_info._stellar_grid_options())
             transit_calc.change_wavelength_bins(transit_bins,
                                                 transit_throughputs)

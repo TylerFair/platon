@@ -30,7 +30,7 @@ def prepare_forward_inputs(atm, *, star_radius, planet_mass, planet_radius,
                            min_abundance=1e-99, min_cross_sec=1e-99,
                            surface_pressure=np.inf, a_over_Rs=0.0,
                            surface_temp=None, redist=0.0, T_het2=None,
-                           het2_cov_frac=None):
+                           het2_cov_frac=None, transit_quadrature="first_order"):
     """Host-side preparation shared by the transit and eclipse calculators.
     Returns (ForwardConfig, ForwardInputs, host bookkeeping dict)."""
     # bot_pressure is min(cloudtop_pressure, surface_pressure): the deepest
@@ -109,7 +109,11 @@ def prepare_forward_inputs(atm, *, star_radius, planet_mass, planet_radius,
         if name in atm.raw["opac_names"]:
             opac_mask[atm.raw["opac_names"].index(name)] = 0
 
-    n_above, shell_mask = atm.get_above_info(P_profile, bot_pressure)
+    if transit_quadrature not in ("first_order", "second_order"):
+        raise ValueError("transit_quadrature must be 'first_order' or 'second_order'")
+    n_above, shell_mask = atm.get_above_info(
+        P_profile, bot_pressure,
+        partial_shell=transit_quadrature == "second_order")
 
     if T_het is None:
         T_het = T_star
@@ -176,6 +180,7 @@ def prepare_forward_inputs(atm, *, star_radius, planet_mass, planet_radius,
         stellar_in_grid=bool(stellar_in_grid),
         has_het=het_cov_frac != 0.0,
         has_het2=het2_cov_frac != 0.0,
+        transit_quadrature=transit_quadrature,
     )
 
     inputs = ForwardInputs(

@@ -40,6 +40,10 @@ class TestBatchedLikelihood(unittest.TestCase):
         evaluator.fit = fit
         evaluator.defaults = {n: p.best_guess for n, p in fit.all_params.items()}
         evaluator.pressures = _default_pressures()
+        # attributes __init__ sets since the transit_quadrature option (2026-12-19): this stub
+        # packs on the default grid, where the sector swap is also decided
+        evaluator.swap_pressures = evaluator.pressures
+        evaluator.quadrature = "first_order"
         evaluator.calc = SimpleNamespace(atm=SimpleNamespace(
             min_temperature=100, max_temperature=4000))
         evaluator.template = np.zeros(fm.SC_N_SCALARS + fm.IX_N_INTS +

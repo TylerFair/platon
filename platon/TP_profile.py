@@ -5,8 +5,23 @@ from .constants import G
 from .params import NUM_LAYERS, MIN_P, MAX_P
 
 
+# Set only inside Profile.resampled: the grid the class-method constructors
+# evaluate on, instead of the default one
+_GRID_OVERRIDE = None
+
+
+def layer_pressures(num_layers=None, min_pressure=None):
+    """num_layers (default NUM_LAYERS) log-uniform pressures from min_pressure
+    (default MIN_P) to MAX_P, in Pa; with both defaults, the default grid."""
+    return np.logspace(np.log10(MIN_P if min_pressure is None else min_pressure),
+                       np.log10(MAX_P),
+                       NUM_LAYERS if num_layers is None else int(num_layers))
+
+
 def _default_pressures():
-    return np.logspace(np.log10(MIN_P), np.log10(MAX_P), NUM_LAYERS)
+    if _GRID_OVERRIDE is not None:
+        return np.array(_GRID_OVERRIDE, dtype=np.float64)
+    return layer_pressures()
 
 
 # Two-point profile: T_top at the top of the model atmosphere (MIN_P = 1e-4 Pa = 1e-9 bar), T_bottom at 1 bar (1e5 Pa),
@@ -58,6 +73,38 @@ class Profile:
         profile = cls(_default_pressures(), temperatures)
         profile.profile_type = profile_type
         profile.profile_params = profile_params
+        return profile
+
+    def resampled(self, pressures):
+        """This profile on another pressure grid: the parameterized profiles
+        are re-evaluated at the new pressures (their functions of P do not
+        depend on the grid), and from_arrays profiles are interpolated
+        linearly in log P (constant beyond their ends).  Returns self on the
+        same grid, and for Profile(pressures, temperatures), which is always
+        used as given."""
+        pressures = np.asarray(pressures, dtype=np.float64)
+        if self.profile_type is None or (
+                pressures.shape == self.pressures.shape and
+                np.array_equal(pressures, self.pressures)):
+            return self
+        params = dict(self.profile_params)
+        builders = {
+            "isothermal": lambda: Profile.isothermal(params["T"]),
+            "parametric": lambda: Profile.parametric(**params),
+            "guillot": lambda: Profile.guillot(**params),
+            "radiative_solution": lambda: Profile.radiative_solution(**params),
+            "two_point": lambda: Profile.two_point(**params)}
+        if self.profile_type in builders:
+            global _GRID_OVERRIDE
+            saved, _GRID_OVERRIDE = _GRID_OVERRIDE, pressures
+            try:
+                return builders[self.profile_type]()
+            finally:
+                _GRID_OVERRIDE = saved
+        temperatures = np.interp(np.log10(pressures), np.log10(self.pressures),
+                                 self.temperatures)
+        profile = Profile(pressures, temperatures)
+        profile.profile_type = "arrays"
         return profile
 
     def get_temperatures(self):
@@ -117,14 +164,14 @@ class Profile:
 
     @classmethod
     def isothermal(cls, T_day):
-        temperatures = np.ones(NUM_LAYERS) * T_day
+        temperatures = np.ones(len(_default_pressures())) * T_day
         return cls._parameterized(temperatures, "isothermal", {"T": T_day})
 
     @classmethod
     def parametric(cls, T0, P1, alpha1, alpha2, P3, T3):
         '''Parametric model from https://arxiv.org/pdf/0910.1347.pdf'''
         P = _default_pressures()
-        P0 = np.min(P)
+        P0 = np.min(layer_pressures())   # the default top, on any grid
 
         ln_P2 = alpha2**2 * (T0 + np.log(P1 / P0)**2 / alpha1**2 - T3) - \
             np.log(P1)**2 + np.log(P3)**2

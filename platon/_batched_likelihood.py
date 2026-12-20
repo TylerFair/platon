@@ -24,6 +24,7 @@ from . import _forward_model as fm
 from ._batched_forward_model import make_forward
 from ._forward_prep import prepare_forward_inputs
 from .TP_profile import Profile, _default_pressures, two_point_temperatures
+from ._atmosphere_solver import partial_shell_mask
 from .constants import G
 from ._params import _GaussianParam
 from .terminator import TwoSectorTerminator
@@ -172,7 +173,14 @@ class BatchedLikelihood:
             if any(p[name] != 0 for name in (p.get(key) or {})
                    if name not in getattr(fit_info, "marginal_params", ())):
                 raise ValueError("Batched likelihood supports integrated {} only".format(key))
-        self.pressures = _default_pressures()
+        # The calculator's layers (TransitDepthCalculator num_layers /
+        # min_pressure); the sector swap stays on the profiles' default grid,
+        # where the scalar path's TwoSectorTerminator decides it
+        self.quadrature = getattr(transit_calc, "transit_quadrature", "first_order")
+        grid = transit_calc.layer_pressures() if hasattr(transit_calc, "layer_pressures") \
+            else None
+        self.swap_pressures = _default_pressures()
+        self.pressures = self.swap_pressures if grid is None else grid
         if self.one_d:
             # The scalar path's own 1-D profile and clouds
             first = SimpleNamespace(
@@ -201,7 +209,8 @@ class BatchedLikelihood:
         cfg, pin, _ = prepare_forward_inputs(
             transit_calc.atm, star_radius=p["Rs"], planet_mass=p["Mp"],
             planet_radius=p["Rp"], P_profile=self.pressures,
-            T_profile=first.profile.temperatures, logZ=p["logZ"], CO_ratio=p["CO_ratio"],
+            T_profile=first.profile.resampled(self.pressures).temperatures,
+            logZ=p["logZ"], CO_ratio=p["CO_ratio"],
             CH4_mult=10.0**p["log_CH4_mult"], gases=self.gases, vmrs=vmrs,
             add_gas_absorption=True,
             add_H_minus_absorption=transit_calc.add_H_minus_absorption, add_scattering=True,
@@ -213,7 +222,8 @@ class BatchedLikelihood:
             frac_scale_height=p["frac_scale_height"], number_density=10.0**p["log_number_density"],
             part_size=10.0**p["log_part_size"], part_size_std=0.5,
             P_quench=10.0**p["log_P_quench"], zero_opacities=zero_opacities,
-            stellar_blackbody=False, bot_pressure=first.cloudtop_pressure)
+            stellar_blackbody=False, bot_pressure=first.cloudtop_pressure,
+            transit_quadrature=self.quadrature)
         self.cfg = cfg
         self.template = pin.packed
         self.stellar_temps = transit_calc.atm.raw["stellar_temps"]
@@ -246,35 +256,38 @@ class BatchedLikelihood:
                 values[LANE + name] = values[name]
         return values
 
-    def _temperatures(self, values, size):
+    def _temperatures(self, values, size, pressures=None):
         """Unclamped temperatures (size, lanes, layers), exactly as the scalar
-        profiles compute them; lanes are the two sectors, or one for 1-D."""
+        profiles compute them; lanes are the two sectors, or one for 1-D.
+        On self.pressures unless pressures is given."""
+        if pressures is None:
+            pressures = self.pressures
         if self.profile_type == "isothermal":
             # Profile.isothermal: np.ones(layers) * T
             T = np.stack([np.broadcast_to(np.asarray(values[s + "T"], dtype=float), (size,))
                           for s in self.prefixes], axis=1)
-            return np.ones(len(self.pressures)) * T[..., None]
+            return np.ones(len(pressures)) * T[..., None]
         if self.profile_type == "two_point":
             # Profile.two_point's own expression, broadcast over rows and lanes
             T = {n: np.stack([np.broadcast_to(np.asarray(values[s + n], dtype=float), (size,))
                               for s in self.prefixes], axis=1) for n in ("T_top", "T_bottom")}
-            return two_point_temperatures(self.pressures, T["T_top"], T["T_bottom"])
+            return two_point_temperatures(pressures, T["T_top"], T["T_bottom"])
         if self.profile_type == "parametric":
             # Profile.parametric mixes scalar and array maths; call it per row
             # so that every operation is the scalar path's own
             names = PROFILE_PARAMS["parametric"]
-            temperatures = np.empty((size, len(self.prefixes), len(self.pressures)))
+            temperatures = np.empty((size, len(self.prefixes), len(pressures)))
             with np.errstate(all="ignore"):
                 for i in range(size):
                     for k, s in enumerate(self.prefixes):
                         params = {n: values[s + n][i] if np.ndim(values[s + n]) else values[s + n]
                                   for n in names}
                         temperatures[i, k] = Profile.from_params_dict(
-                            "parametric", params).temperatures
+                            "parametric", params).resampled(pressures).temperatures
             return temperatures
-        return self._guillot_temperatures(values, size)
+        return self._guillot_temperatures(values, size, pressures)
 
-    def _guillot_temperatures(self, values, size):
+    def _guillot_temperatures(self, values, size, pressures):
         """Unclamped Guillot temperatures (size, lanes, layers), as Profile.guillot
         computes them: its scalar powers use C pow, its array ones the ufunc."""
         def shared(name):
@@ -287,7 +300,7 @@ class BatchedLikelihood:
             return np.stack([np.broadcast_to(np.asarray(values[s + name], dtype=float), (size,))
                              for s in self.prefixes], axis=1)
 
-        p = self.pressures
+        p = pressures
         g = G * column("Mp") / _scalar_power(column("Rp"), 2)
         t_eq = sectors("beta") * np.sqrt(shared("Rs") / (2 * shared("a"))) * \
             column("T_star")[:, None]
@@ -303,16 +316,17 @@ class BatchedLikelihood:
             return t4**0.25
 
     def _swap(self, temperatures):
+        """From temperatures on self.swap_pressures."""
         if self.one_d:
             return np.zeros(len(temperatures), dtype=bool)
-        probed = (self.pressures >= 10) & (self.pressures <= 1e5)
+        probed = (self.swap_pressures >= 10) & (self.swap_pressures <= 1e5)
         means = temperatures[..., probed].mean(axis=2)
         return means[:, 0] > means[:, 1]
 
     def sector_swap(self, rows):
         """Whether sector1 is the hotter sector (so labelled hot), per row."""
         rows = np.asarray(rows, dtype=float)
-        return self._swap(self._temperatures(self._values(rows), len(rows)))
+        return self._swap(self._temperatures(self._values(rows), len(rows), self.swap_pressures))
 
     def prepare(self, rows):
         """Float64 numpy profiles/validation, followed by one float32 pack.
@@ -369,7 +383,9 @@ class BatchedLikelihood:
         p = self.pressures
         temperatures = self._temperatures(values, size)
         reject(np.any(np.isnan(temperatures), axis=(1, 2)), INVALID_PROFILE)
-        values["_batch_swap"] = self._swap(temperatures)
+        values["_batch_swap"] = self._swap(
+            temperatures if self.pressures is self.swap_pressures else
+            self._temperatures(values, size, self.swap_pressures))
         if not self.one_d:
             # With all of the area in one sector the scalar path skips the other
             cold_fraction = np.where(values["_batch_swap"], 1 - fraction, fraction)
@@ -455,6 +471,9 @@ class BatchedLikelihood:
         offset = fm.SC_N_SCALARS + fm.IX_N_INTS
         packed[:, :, offset:offset + len(p)] = temperatures
         packed[:, :, offset + 2 * len(p):offset + 3 * len(p) - 1] = above[..., 1:]
+        if self.quadrature == "second_order":
+            packed[:, :, offset + 2 * len(p):offset + 3 * len(p) - 1] = \
+                partial_shell_mask(p, cloudtop)
         if vmrs is not None:
             vmrs = np.asarray(vmrs, dtype=np.float32)
         return packed, vmrs, valid, fallback, values, clouds, fraction, reasons
