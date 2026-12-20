@@ -59,10 +59,10 @@ class TwoSectorTerminator:
 
         kind = self.cold.profile.profile_type
         if kind != self.hot.profile.profile_type or \
-           kind not in ("isothermal", "guillot", "parametric"):
+           kind not in ("isothermal", "guillot", "parametric", "two_point"):
             raise ValueError(
                 "cold and hot profiles must use the same isothermal, "
-                "Guillot or parametric parameterization")
+                "Guillot, parametric or two-point parameterization")
 
         if sector_temperature(self.cold.profile) > sector_temperature(self.hot.profile):
             raise ValueError("cold profile must not be hotter than hot profile")
@@ -96,6 +96,9 @@ class TwoSectorTerminator:
             values[f"{label}.cloud_fraction"] = sector.cloud_fraction
             if self.profile_type == "isothermal":
                 values[f"{label}.T"] = sector.profile.profile_params["T"]
+            elif self.profile_type == "two_point":
+                values[f"{label}.T_top"] = sector.profile.profile_params["T_top"]
+                values[f"{label}.T_bottom"] = sector.profile.profile_params["T_bottom"]
             elif self.profile_type == "parametric":
                 for name, value in sector.profile.profile_params.items():
                     if name in ("P1", "P3"):
@@ -121,6 +124,8 @@ class TwoSectorTerminator:
         for label in ("sector1", "sector2"):
             if self.profile_type == "isothermal":
                 profile = Profile.isothermal(params[f"{label}.T"])
+            elif self.profile_type == "two_point":
+                profile = Profile.two_point(params[f"{label}.T_top"], params[f"{label}.T_bottom"])
             elif self.profile_type == "parametric":
                 profile = Profile.from_params_dict("parametric", {
                     name[len(label) + 1:]: value for name, value in params.items()

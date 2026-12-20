@@ -23,7 +23,7 @@ from scipy.stats import norm
 from . import _forward_model as fm
 from ._batched_forward_model import make_forward
 from ._forward_prep import prepare_forward_inputs
-from .TP_profile import Profile, _default_pressures
+from .TP_profile import Profile, _default_pressures, two_point_temperatures
 from .constants import G
 from ._params import _GaussianParam
 from .terminator import TwoSectorTerminator
@@ -36,7 +36,8 @@ GUILLOT_SHARED = ("T_star", "Rs", "a", "Mp", "Rp", "log_k_th", "T_int")
 CLOUD_PARAMS = ("log_cloudtop_P", "log_scatt_factor", "scatt_slope", "cloud_fraction")
 # Per-sector profile parameters of each supported two-sector profile type
 PROFILE_PARAMS = {"guillot": ("beta", "log_gamma"), "isothermal": ("T",),
-                  "parametric": ("T0", "log_P1", "alpha1", "alpha2", "log_P3", "T3")}
+                  "parametric": ("T0", "log_P1", "alpha1", "alpha2", "log_P3", "T3"),
+                  "two_point": ("T_top", "T_bottom")}
 # Rejection reasons: the scalar path's AtmosphereError messages where it raises
 INVALID_PROFILE = "Invalid T/P profile"
 INVALID_TEMPERATURES = "Invalid temperatures in T/P profile"
@@ -253,6 +254,11 @@ class BatchedLikelihood:
             T = np.stack([np.broadcast_to(np.asarray(values[s + "T"], dtype=float), (size,))
                           for s in self.prefixes], axis=1)
             return np.ones(len(self.pressures)) * T[..., None]
+        if self.profile_type == "two_point":
+            # Profile.two_point's own expression, broadcast over rows and lanes
+            T = {n: np.stack([np.broadcast_to(np.asarray(values[s + n], dtype=float), (size,))
+                              for s in self.prefixes], axis=1) for n in ("T_top", "T_bottom")}
+            return two_point_temperatures(self.pressures, T["T_top"], T["T_bottom"])
         if self.profile_type == "parametric":
             # Profile.parametric mixes scalar and array maths; call it per row
             # so that every operation is the scalar path's own

@@ -9,6 +9,21 @@ def _default_pressures():
     return np.logspace(np.log10(MIN_P), np.log10(MAX_P), NUM_LAYERS)
 
 
+# Two-point profile: T_top at the top of the model atmosphere (MIN_P = 1e-4 Pa = 1e-9 bar), T_bottom at 1 bar (1e5 Pa),
+# linear in log10 P between, isothermal below 1 bar
+TWO_POINT_LOG_P_TOP = np.log10(MIN_P)
+TWO_POINT_LOG_P_BOTTOM = 5.0
+
+
+def two_point_temperatures(pressures, T_top, T_bottom):
+    """T_bottom at and below P_bottom (1 bar), T_top at P_top (MIN_P, the model top), linear in log10 P between.  Broadcasts over leading
+    axes of T_top / T_bottom (one shared expression for the scalar and batched paths)."""
+    f = np.clip((TWO_POINT_LOG_P_BOTTOM - np.log10(pressures)) / (TWO_POINT_LOG_P_BOTTOM - TWO_POINT_LOG_P_TOP), 0.0, 1.0)
+    T_top = np.asarray(T_top, dtype=np.float64)[..., None]
+    T_bottom = np.asarray(T_bottom, dtype=np.float64)[..., None]
+    return T_bottom + (T_top - T_bottom) * f
+
+
 class Profile:
     """A temperature/pressure profile.
 
@@ -17,6 +32,7 @@ class Profile:
     the temperatures on the default pressure grid::
 
         Profile.isothermal(1000)
+        Profile.two_point(T_top, T_bottom)
         Profile.parametric(T0, P1, alpha1, alpha2, P3, T3)
         Profile.guillot(T_star, Rs, a, Mp, Rp, beta, log_k_th, log_gamma)
         Profile.radiative_solution(T_star, Rs, a, Mp, Rp, beta, ...)
@@ -76,6 +92,8 @@ class Profile:
                 params_dict["Mp"], params_dict["Rp"], params_dict["beta"],
                 params_dict["log_k_th"], params_dict["log_gamma"],
                 params_dict.get("T_int", 100))
+        elif profile_type == "two_point":
+            return cls.two_point(params_dict["T_top"], params_dict["T_bottom"])
         else:
             raise ValueError("Unknown profile type: {}".format(profile_type))
 
@@ -89,6 +107,13 @@ class Profile:
         temperatures = np.interp(np.log10(_default_pressures()),
                                  np.log10(P_profile), T_profile)
         return cls._parameterized(temperatures, "arrays", {})
+
+    @classmethod
+    def two_point(cls, T_top, T_bottom):
+        """T_top at the top of the model atmosphere (MIN_P = 1e-9 bar), T_bottom at 1 bar, linear in log P between;
+        isothermal below 1 bar."""
+        temperatures = two_point_temperatures(_default_pressures(), T_top, T_bottom)
+        return cls._parameterized(temperatures, "two_point", dict(T_top=T_top, T_bottom=T_bottom))
 
     @classmethod
     def isothermal(cls, T_day):
